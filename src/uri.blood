@@ -132,45 +132,358 @@ priv fn has_control_or_space(s: str) -> bool {
     false
 }
 
-priv fn is_private_172(host: str) -> bool {
-    if !host.starts_with("172.") {
+priv fn is_valid_port_str(port_str: view str) -> bool {
+    if port_str.is_empty() || port_str.len() > 5u64 {
         return false
     }
-    // Check second octet 16..=31 followed by '.'
-    let rest: view str = host[4u64..host.len()]
-    let dot: u64 = rest.find(".") catch { NotFound { .. } => return false }
-    if dot == 0u64 || dot > 3u64 {
-        return false
+    let i: u64 = 0u64
+    while i < port_str.len() {
+        let b: u8 = port_str.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return false
+        }
+        i += 1u64
     }
-    let oct_str: view str = rest[0u64..dot]
-    let oct: u64 = std.num.parse_u64(oct_str) catch {
+    let p: u64 = std.num.parse_u64(port_str) catch {
         std.Malformed { .. } => return false
         std.Overflow { .. } => return false
     }
-    oct >= 16u64 && oct <= 31u64
+    p >= 1u64 && p <= 65535u64
+}
+
+priv fn hex_nibble_lower(b: u8) -> u8 {
+    if b >= 48u8 && b <= 57u8 {
+        b - 48u8
+    } else if b >= 97u8 && b <= 102u8 {
+        b - 87u8
+    } else {
+        255u8
+    }
+}
+
+priv fn parse_ipv4_number(part: str) -> Option<u64> {
+    if part.is_empty() {
+        return .None
+    }
+    // Hex: `0x...`
+    if part.len() >= 2u64 && part.byte(0u64) == 48u8 && part.byte(1u64) == 120u8 {
+        if part.len() == 2u64 || part.len() > 18u64 {
+            return .None
+        }
+        let val: u64 = 0u64
+        let i: u64 = 2u64
+        while i < part.len() {
+            let d: u8 = hex_nibble_lower(part.byte(i))
+            if d >= 16u8 {
+                return .None
+            }
+            if val > (std.u64.MAX - d.to_u64()) / 16u64 {
+                return .None
+            }
+            val = val * 16u64 + d.to_u64()
+            i += 1u64
+        }
+        return .Some(val)
+    }
+    // Octal: leading `0` with length > 1
+    if part.len() > 1u64 && part.byte(0u64) == 48u8 {
+        let val: u64 = 0u64
+        let i: u64 = 1u64
+        while i < part.len() {
+            let b: u8 = part.byte(i)
+            if b < 48u8 || b > 55u8 {
+                return .None
+            }
+            let d: u64 = (b - 48u8).to_u64()
+            if val > (std.u64.MAX - d) / 8u64 {
+                return .None
+            }
+            val = val * 8u64 + d
+            i += 1u64
+        }
+        return .Some(val)
+    }
+    // Decimal
+    let val: u64 = 0u64
+    let i: u64 = 0u64
+    while i < part.len() {
+        let b: u8 = part.byte(i)
+        if b < 48u8 || b > 57u8 {
+            return .None
+        }
+        let d: u64 = (b - 48u8).to_u64()
+        if val > (std.u64.MAX - d) / 10u64 {
+            return .None
+        }
+        val = val * 10u64 + d
+        i += 1u64
+    }
+    .Some(val)
+}
+
+priv fn is_blocked_ipv4_u32(ip: u32) -> bool {
+    let a: u32 = (ip >> 24u32) & 255u32
+    let b: u32 = (ip >> 16u32) & 255u32
+    if a == 0u32 || a == 10u32 || a == 127u32 || a >= 224u32 {
+        return true
+    }
+    if a == 100u32 && b >= 64u32 && b <= 127u32 {
+        return true
+    }
+    if a == 169u32 && b == 254u32 {
+        return true
+    }
+    if a == 172u32 && b >= 16u32 && b <= 31u32 {
+        return true
+    }
+    if a == 192u32 && b == 168u32 {
+        return true
+    }
+    false
+}
+
+/// Checks if `host` (lowercased, trailing dots stripped) parses as a numeric IPv4 literal
+/// (including decimal integer, hex `0x...`, octal `0...`, and 1/2/3/4-part shorthand forms).
+/// Returns `true` if it is a blocked/private/loopback/link-local/reserved IPv4 or malformed numeric IPv4.
+priv fn is_blocked_ipv4_host(host: str) -> bool {
+    let parts: Vec<str> = host.split(".")
+    let n: u64 = parts.len()
+    if n == 0u64 || n > 4u64 {
+        return false
+    }
+    let vals: Vec<u64> = Vec.with_capacity<u64>(n)
+    let i: u64 = 0u64
+    while i < n {
+        let p: str = parts[i].clone()
+        let parsed: Option<u64> = parse_ipv4_number(p)
+        if parsed is .Some(v) {
+            vals.push(v)
+        } else {
+            return false
+        }
+        i += 1u64
+    }
+    // All parts are numeric (decimal/octal/hex): pack according to WHATWG IPv4 rules.
+    let k: u64 = 0u64
+    while k + 1u64 < n {
+        if vals[k] > 255u64 {
+            return true
+        }
+        k += 1u64
+    }
+    let last_val: u64 = vals[n - 1u64]
+    let ip: u32 = if n == 1u64 {
+        if last_val > 4294967295u64 {
+            return true
+        }
+        last_val.to_u32()
+    } else if n == 2u64 {
+        if last_val > 16777215u64 {
+            return true
+        }
+        (vals[0u64].to_u32() << 24u32) | last_val.to_u32()
+    } else if n == 3u64 {
+        if last_val > 65535u64 {
+            return true
+        }
+        (vals[0u64].to_u32() << 24u32) | (vals[1u64].to_u32() << 16u32) | last_val.to_u32()
+    } else {
+        if last_val > 255u64 {
+            return true
+        }
+        (vals[0u64].to_u32() << 24u32)
+            | (vals[1u64].to_u32() << 16u32)
+            | (vals[2u64].to_u32() << 8u32)
+            | last_val.to_u32()
+    }
+    is_blocked_ipv4_u32(ip)
+}
+
+priv fn parse_dotted_ipv4_strict(s: str) -> Option<u32> {
+    let parts: Vec<str> = s.split(".")
+    if parts.len() != 4u64 {
+        return .None
+    }
+    let ip: u32 = 0u32
+    let i: u64 = 0u64
+    while i < 4u64 {
+        let p: str = parts[i].clone()
+        if p.is_empty() || p.len() > 3u64 {
+            return .None
+        }
+        let oct: u64 = std.num.parse_u64(p) catch {
+            std.Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        if oct > 255u64 {
+            return .None
+        }
+        ip = (ip << 8u32) | oct.to_u32()
+        i += 1u64
+    }
+    .Some(ip)
+}
+
+priv fn parse_hex_u16(s: str) -> Option<u16> {
+    if s.is_empty() || s.len() > 4u64 {
+        return .None
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let d: u8 = hex_nibble_lower(s.byte(i))
+        if d >= 16u8 {
+            return .None
+        }
+        val = (val << 4u32) | d.to_u32()
+        i += 1u64
+    }
+    .Some(val.to_u16())
+}
+
+priv fn parse_ipv6_groups(inner: str) -> Option<Vec<u16>> {
+    if inner.is_empty() || inner.contains("%") {
+        return .None
+    }
+    // Check for `::` compression (at most one occurrence).
+    let dcolon: u64 = inner.find("::") catch { NotFound { .. } => inner.len() }
+    let has_compress: bool = dcolon < inner.len()
+    let left_str: str = if has_compress { inner[0u64..dcolon].clone() } else { inner.clone() }
+    let right_str: str = if has_compress { inner[dcolon + 2u64..inner.len()].clone() } else { "" }
+    if has_compress && right_str.contains("::") {
+        return .None
+    }
+
+    let left_groups: Vec<u16> = []
+    if !left_str.is_empty() {
+        let lparts: Vec<str> = left_str.split(":")
+        let i: u64 = 0u64
+        while i < lparts.len() {
+            let p: str = lparts[i].clone()
+            if !has_compress && i + 1u64 == lparts.len() && p.contains(".") {
+                let .Some(ip) = parse_dotted_ipv4_strict(p) else { return .None }
+                left_groups.push(((ip >> 16u32) & 65535u32).to_u16())
+                left_groups.push((ip & 65535u32).to_u16())
+            } else {
+                let .Some(g) = parse_hex_u16(p) else { return .None }
+                left_groups.push(g)
+            }
+            i += 1u64
+        }
+    }
+
+    let right_groups: Vec<u16> = []
+    if !right_str.is_empty() {
+        let rparts: Vec<str> = right_str.split(":")
+        let i: u64 = 0u64
+        while i < rparts.len() {
+            let p: str = rparts[i].clone()
+            if i + 1u64 == rparts.len() && p.contains(".") {
+                let .Some(ip) = parse_dotted_ipv4_strict(p) else { return .None }
+                right_groups.push(((ip >> 16u32) & 65535u32).to_u16())
+                right_groups.push((ip & 65535u32).to_u16())
+            } else {
+                let .Some(g) = parse_hex_u16(p) else { return .None }
+                right_groups.push(g)
+            }
+            i += 1u64
+        }
+    }
+
+    let total_present: u64 = left_groups.len() + right_groups.len()
+    if has_compress {
+        if total_present >= 8u64 {
+            return .None
+        }
+    } else if total_present != 8u64 {
+        return .None
+    }
+
+    let out: Vec<u16> = Vec.with_capacity<u16>(8u64)
+    let i: u64 = 0u64
+    while i < left_groups.len() {
+        out.push(left_groups[i])
+        i += 1u64
+    }
+    let zeros: u64 = 8u64 - total_present
+    let z: u64 = 0u64
+    while z < zeros {
+        out.push(0u16)
+        z += 1u64
+    }
+    let j: u64 = 0u64
+    while j < right_groups.len() {
+        out.push(right_groups[j])
+        j += 1u64
+    }
+    .Some(out)
 }
 
 priv fn is_blocked_ipv6_host(host: str) -> bool {
     // `host` is lowercased and starts with '[' and ends with ']'
-    if host == "[::1]" || host == "[::]" || host == "[0:0:0:0:0:0:0:1]" || host == "[0:0:0:0:0:0:0:0]" {
+    if host.len() < 3u64 {
         return true
     }
-    if host.starts_with("[::ffff:127.")
-        || host.starts_with("[::ffff:10.")
-        || host.starts_with("[::ffff:192.168.")
-        || host.starts_with("[::ffff:169.254.")
-        || host.starts_with("[fe80:")
-        || host.starts_with("[fc")
-        || host.starts_with("[fd")
-    {
+    let inner: str = host[1u64..host.len() - 1u64].clone()
+    let .Some(g) = parse_ipv6_groups(inner) else {
+        // Fail closed on any malformed IPv6 literal or zone ID.
         return true
+    }
+    let g0: u16 = g[0u64]
+    let g1: u16 = g[1u64]
+    let g2: u16 = g[2u64]
+    let g3: u16 = g[3u64]
+    let g4: u16 = g[4u64]
+    let g5: u16 = g[5u64]
+    let g6: u16 = g[6u64]
+    let g7: u16 = g[7u64]
+
+    // Unspecified `::` and loopback `::1`
+    let first_six_zero: bool = g0 == 0u16 && g1 == 0u16 && g2 == 0u16 && g3 == 0u16 && g4 == 0u16 && g5 == 0u16
+    if first_six_zero && g6 == 0u16 && (g7 == 0u16 || g7 == 1u16) {
+        return true
+    }
+    // Link-local `fe80::/10` (`0xfe80..=0xfebf`)
+    if (g0 & 65472u16) == 65152u16 {
+        return true
+    }
+    // Unique local `fc00::/7` (`0xfc00..=0xfdff`)
+    if (g0 & 65024u16) == 64512u16 {
+        return true
+    }
+    // Multicast `ff00::/8`
+    if (g0 & 65280u16) == 65280u16 {
+        return true
+    }
+    let tail_v4: u32 = (g6.to_u32() << 16u32) | g7.to_u32()
+    // IPv4-mapped `::ffff:0:0/96` (covers both `[::ffff:127.0.0.1]` and `[::ffff:7f00:1]`)
+    if g0 == 0u16 && g1 == 0u16 && g2 == 0u16 && g3 == 0u16 && g4 == 0u16 && g5 == 65535u16 {
+        return is_blocked_ipv4_u32(tail_v4)
+    }
+    // IPv4-translated `::ffff:0:0:0/96`
+    if g0 == 0u16 && g1 == 0u16 && g2 == 0u16 && g3 == 0u16 && g4 == 65535u16 && g5 == 0u16 {
+        return is_blocked_ipv4_u32(tail_v4)
+    }
+    // NAT64 well-known prefix `64:ff9b::/96`
+    if g0 == 100u16 && g1 == 65435u16 && g2 == 0u16 && g3 == 0u16 && g4 == 0u16 && g5 == 0u16 {
+        return is_blocked_ipv4_u32(tail_v4)
+    }
+    // Deprecated IPv4-compatible `::/96`
+    if first_six_zero {
+        return is_blocked_ipv4_u32(tail_v4)
+    }
+    // 6to4 `2002::/16` (embedded IPv4 in g1..g2)
+    if g0 == 8194u16 {
+        let v4_6to4: u32 = (g1.to_u32() << 16u32) | g2.to_u32()
+        return is_blocked_ipv4_u32(v4_6to4)
     }
     false
 }
 
 /// Returns `true` iff `url` is a safe external `http://` or `https://` URL
 /// that does not target loopback, link-local, or private/internal networks
-/// (`localhost`, `127.*`, `169.254.*`, `10.*`, `192.168.*`, `172.16-31.*`, `0.*`, `[::1]`).
+/// (`localhost`, `127.*`, `169.254.*`, `10.*`, `100.64-127.*`, `192.168.*`, `172.16-31.*`,
+/// `0.*`, decimal/hex/octal/shorthand IPv4, `[::1]`, IPv4-mapped IPv6, `fe80::/10`, `fc00::/7`).
 pub fn is_safe_url(url: str) -> bool {
     let trimmed: str = url.trim()
     if trimmed.is_empty() || has_control_or_space(trimmed) {
@@ -220,13 +533,29 @@ pub fn is_safe_url(url: str) -> bool {
         if close >= auth_end {
             return false
         }
-        let ipv6_host: view str = low[host_start..close + 1u64]
+        let after_bracket: u64 = close + 1u64
+        if after_bracket < auth_end {
+            if low.byte(after_bracket) != 58u8 {
+                return false
+            }
+            let port_str: view str = low[after_bracket + 1u64..auth_end]
+            if !is_valid_port_str(port_str) {
+                return false
+            }
+        }
+        let ipv6_host: str = low[host_start..close + 1u64].clone()
         return !is_blocked_ipv6_host(ipv6_host)
     }
     // Split off optional `:port`
     let host_end: u64 = host_start
     while host_end < auth_end && low.byte(host_end) != 58u8 {
         host_end += 1u64
+    }
+    if host_end < auth_end {
+        let port_str: view str = low[host_end + 1u64..auth_end]
+        if !is_valid_port_str(port_str) {
+            return false
+        }
     }
     // Strip trailing dots (e.g. `localhost.`)
     while host_end > host_start && low.byte(host_end - 1u64) == 46u8 {
@@ -235,16 +564,10 @@ pub fn is_safe_url(url: str) -> bool {
     if host_end <= host_start {
         return false
     }
-    let host: view str = low[host_start..host_end]
+    let host: str = low[host_start..host_end].clone()
     if host == "localhost"
         || host.ends_with(".localhost")
-        || host.starts_with("127.")
-        || host.starts_with("169.254.")
-        || host.starts_with("10.")
-        || host.starts_with("192.168.")
-        || host.starts_with("0.")
-        || host == "0.0.0.0"
-        || is_private_172(host)
+        || is_blocked_ipv4_host(host)
     {
         return false
     }
@@ -282,8 +605,22 @@ priv fn is_known_ce_page(low: str) -> bool {
         || low == "ce-uri-1"
 }
 
+priv fn has_control_char(s: str) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b < 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
 /// Normalize omnibox / address-bar input into a canonical `ce://` URI:
 /// - empty -> `ce://newtab`
+/// - inputs with ASCII control characters -> percent-encoded `ce://find/...`
 /// - `cell://...` -> `ce://...`
 /// - `ce://...` / `ce-ref://...` / `about:...` -> preserved
 /// - `https://...` / `http://...` -> `ce://web/...`
@@ -295,6 +632,10 @@ pub fn normalize_ce_uri(raw: str) -> str {
     let s: str = raw.trim()
     if s.is_empty() {
         return "ce://newtab"
+    }
+    if has_control_char(s) {
+        let enc: str = percent_encode_bytes(s, false)
+        return "ce://find/$enc"
     }
     let low: str = ascii_lower(s)
     if low.starts_with("cell://") {

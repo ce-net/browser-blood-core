@@ -272,3 +272,37 @@ test "ffi exports delegate accurately to Blood core" {
     let count: u32 = bbc_pick_tabs_to_suspend(tabs, 3u32, 2u64, mut out)
     assert(count == 1u32 && out[0u64] == 1u32)
 }
+
+// --- HTML: html_escape & percent_decode ---
+
+test "html_escape escapes XSS payloads and preserves normal text" {
+    assert(html_escape("") == "")
+    assert(html_escape("hello world 123") == "hello world 123")
+    assert(html_escape("café / ce://foreman") == "café / ce://foreman")
+    assert(html_escape("<script>alert(\"xss\" & '1')</script>") == "&lt;script&gt;alert(&quot;xss&quot; &amp; &#39;1&#39;)&lt;/script&gt;")
+    assert(html_escape("<img src=x onerror=\"alert('hi')\">") == "&lt;img src=x onerror=&quot;alert(&#39;hi&#39;)&quot;&gt;")
+    assert(html_escape("a < b && b > c") == "a &lt; b &amp;&amp; b &gt; c")
+}
+
+test "percent_decode handles plus, valid hex, UTF-8, and malformed sequences safely" {
+    assert(percent_decode("") == "")
+    assert(percent_decode("plain-text_123") == "plain-text_123")
+    assert(percent_decode("hello+world") == "hello world")
+    assert(percent_decode("a+%26+b") == "a & b")
+    assert(percent_decode("repo%3Anotes%2Fa.md") == "repo:notes/a.md")
+    assert(percent_decode("%2f%2F%3a%3A") == "//::")
+    assert(percent_decode("caf%C3%A9") == "café")
+
+    // Truncated and malformed `%` sequences must not panic and keep literal `%`
+    assert(percent_decode("%") == "%")
+    assert(percent_decode("%2") == "%2")
+    assert(percent_decode("abc%2") == "abc%2")
+    assert(percent_decode("%ZZ") == "%ZZ")
+    assert(percent_decode("%2G") == "%2G")
+    assert(percent_decode("100%+done%ZZ%2") == "100% done%ZZ%2")
+
+    // Invalid UTF-8 bytes from percent-decoding must not panic
+    let bad_utf8: str = percent_decode("ok%FFend")
+    assert(bad_utf8.starts_with("ok"))
+    assert(bad_utf8.ends_with("end"))
+}

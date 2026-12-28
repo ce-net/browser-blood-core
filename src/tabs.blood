@@ -1,0 +1,127 @@
+namespace browser_blood_core
+
+// LRU tab sleep scheduler for CE Browser so background tabs are suspended
+// deterministically to keep memory footprint ultra-low.
+
+@repr(C)
+@derive(Copy)
+pub struct TabSlot {
+    pub id: u32
+    pub live: bool
+    pub last_used_ms: u64
+}
+
+priv fn cmp_tab_lru(a: TabSlot, b: TabSlot) -> Ordering {
+    if a.last_used_ms < b.last_used_ms {
+        .Less
+    } else if a.last_used_ms > b.last_used_ms {
+        .Greater
+    } else if a.id < b.id {
+        .Less
+    } else if a.id > b.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Choose which live tabs to suspend so at most `max_live` tabs stay live,
+/// never suspending `active_tab_id`. Returns least-recently-used tab IDs first
+/// (with deterministic ascending `id` tie-breaking).
+pub fn pick_tabs_to_suspend(tabs: [TabSlot], active_tab_id: u32, max_live: u64) -> Vec<u32> {
+    let live: Vec<TabSlot> = Vec.with_capacity<TabSlot>(tabs.len())
+    let i: u64 = 0u64
+    while i < tabs.len() {
+        let t: TabSlot = tabs[i]
+        if t.live && t.id != active_tab_id {
+            live.push(t)
+        }
+        i += 1u64
+    }
+    let room: u64 = if max_live > 0u64 { max_live - 1u64 } else { 0u64 }
+    if live.len() <= room {
+        return []
+    }
+    live.sort_by { a, b => cmp_tab_lru(a, b) }
+    let need: u64 = live.len() - room
+    let out: Vec<u32> = Vec.with_capacity<u32>(need)
+    let j: u64 = 0u64
+    while j < need {
+        out.push(live[j].id)
+        j += 1u64
+    }
+    out
+}
+
+/// Zero-allocation LRU tab sleep scheduler that writes up to `out_ids.len()`
+/// least-recently-used tab IDs directly into `out_ids`, returning how many
+/// IDs were written. Ideal for FFI and `@budget(max_heap_allocs: 0)` hot paths.
+pub fn pick_tabs_to_suspend_into(
+    tabs: [TabSlot],
+    active_tab_id: u32,
+    max_live: u64,
+    mut out_ids: [u32],
+) -> u32 {
+    let live_other: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tabs.len() {
+        let t: TabSlot = tabs[i]
+        if t.live && t.id != active_tab_id {
+            live_other += 1u64
+        }
+        i += 1u64
+    }
+    let room: u64 = if max_live > 0u64 { max_live - 1u64 } else { 0u64 }
+    if live_other <= room {
+        return 0u32
+    }
+    let need: u64 = live_other - room
+    let cap: u64 = if need < out_ids.len() { need } else { out_ids.len() }
+    let written: u64 = 0u64
+    let has_prev: bool = false
+    let prev_ts: u64 = 0u64
+    let prev_id: u32 = 0u32
+
+    while written < cap {
+        let found: bool = false
+        let best_ts: u64 = 0u64
+        let best_id: u32 = 0u32
+        let k: u64 = 0u64
+        while k < tabs.len() {
+            let t: TabSlot = tabs[k]
+            if t.live && t.id != active_tab_id {
+                let after_prev: bool = if !has_prev {
+                    true
+                } else if t.last_used_ms > prev_ts {
+                    true
+                } else {
+                    t.last_used_ms == prev_ts && t.id > prev_id
+                }
+                if after_prev {
+                    let better: bool = if !found {
+                        true
+                    } else if t.last_used_ms < best_ts {
+                        true
+                    } else {
+                        t.last_used_ms == best_ts && t.id < best_id
+                    }
+                    if better {
+                        found = true
+                        best_ts = t.last_used_ms
+                        best_id = t.id
+                    }
+                }
+            }
+            k += 1u64
+        }
+        if !found {
+            break
+        }
+        out_ids[written] = best_id
+        written += 1u64
+        has_prev = true
+        prev_ts = best_ts
+        prev_id = best_id
+    }
+    written.to_u32()
+}

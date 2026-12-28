@@ -1,0 +1,274 @@
+namespace browser_blood_core
+
+// Comprehensive unit tests for `browser_blood_core` (URI, Tabs LRU, Omnibox, FFI).
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_suspend(tabs: [TabSlot], active: u32, max_live: u64, mut out: [u32]) -> u32 {
+    pick_tabs_to_suspend_into(tabs, active, max_live, mut out)
+}
+
+// --- URI: clean_slug ---
+
+test "clean_slug normalizes case, spaces, punctuation, and trims dashes" {
+    assert(clean_slug("  Hello World!  ") == "hello-world")
+    assert(clean_slug("Market.Catalog_v2") == "market.catalog_v2")
+    assert(clean_slug("---foo/bar@baz---") == "foo-bar-baz")
+    assert(clean_slug("   ") == "")
+    assert(clean_slug("!!!") == "")
+    assert(clean_slug("..") == "..")
+}
+
+// --- URI: is_safe_url ---
+
+test "is_safe_url allows public http and https URLs" {
+    assert(is_safe_url("https://example.com"))
+    assert(is_safe_url("http://example.com:8080/path?q=1#frag"))
+    assert(is_safe_url("HTTPS://CE-NET.COM/apps/foreman"))
+    assert(is_safe_url("https://172.32.0.1/public"))
+    assert(is_safe_url("https://172.15.9.9/public"))
+    assert(is_safe_url("https://[2606:4700:4700::1111]/dns"))
+}
+
+test "is_safe_url blocks non-http schemes, localhost, private IPs, and loopback IPv6" {
+    assert(!is_safe_url(""))
+    assert(!is_safe_url("   "))
+    assert(!is_safe_url("javascript:alert(1)"))
+    assert(!is_safe_url("file:///etc/passwd"))
+    assert(!is_safe_url("data:text/html,<h1>hi</h1>"))
+    assert(!is_safe_url("ftp://example.com/file"))
+    assert(!is_safe_url("ce://foreman"))
+    assert(!is_safe_url("http://localhost/admin"))
+    assert(!is_safe_url("https://LOCALHOST.:3000/"))
+    assert(!is_safe_url("http://app.localhost/secret"))
+    assert(!is_safe_url("http://127.0.0.1:7780/"))
+    assert(!is_safe_url("http://127.255.0.1/"))
+    assert(!is_safe_url("http://169.254.169.254/latest/meta-data/"))
+    assert(!is_safe_url("http://10.0.0.1/"))
+    assert(!is_safe_url("http://192.168.1.1/router"))
+    assert(!is_safe_url("http://172.16.0.5/internal"))
+    assert(!is_safe_url("http://172.31.255.254/internal"))
+    assert(!is_safe_url("http://0.0.0.0/"))
+    assert(!is_safe_url("http://[::1]:8080/"))
+    assert(!is_safe_url("http://[::]/"))
+    assert(!is_safe_url("http://[fe80::1]/"))
+    assert(!is_safe_url("http://example.com@127.0.0.1/bypass"))
+    assert(!is_safe_url("https://example.com/has space"))
+}
+
+// --- URI: normalize_ce_uri ---
+
+test "normalize_ce_uri handles empty, schemes, .ce domains, known pages, and search" {
+    assert(normalize_ce_uri("") == "ce://newtab")
+    assert(normalize_ce_uri("   ") == "ce://newtab")
+    assert(normalize_ce_uri("cell://market") == "ce://market")
+    assert(normalize_ce_uri("ce://foreman#spend") == "ce://foreman#spend")
+    assert(normalize_ce_uri("ce-ref://abc123") == "ce-ref://abc123")
+    assert(normalize_ce_uri("https://github.com/ce-net") == "ce://web/github.com/ce-net")
+    assert(normalize_ce_uri("http://example.org/a") == "ce://web/example.org/a")
+    assert(normalize_ce_uri("about:blank") == "about:blank")
+    assert(normalize_ce_uri("myshop.ce/cart") == "ce://myshop.ce/cart")
+    assert(normalize_ce_uri("ACCOUNTS.MESH.CE") == "ce://accounts.mesh.ce")
+    assert(normalize_ce_uri("example.com/docs") == "ce://web/example.com/docs")
+    assert(normalize_ce_uri("market") == "ce://market")
+    assert(normalize_ce_uri("marketplace") == "ce://market")
+    assert(normalize_ce_uri("village") == "ce://village")
+    assert(normalize_ce_uri("biz-os") == "ce://biz")
+    assert(normalize_ce_uri("youtube") == "ce://web/www.youtube.com/")
+    assert(normalize_ce_uri("hello world") == "ce://find/hello%20world")
+}
+
+// --- URI: hit_uri ---
+
+test "hit_uri routes valid hits and rejects empty or dot-only slugs" {
+    assert(hit_uri("cell", "cell:market.catalog", "") == .Some("ce://market.catalog"))
+    assert(hit_uri("app", "app:My Cool App!", "") == .Some("ce://my-cool-app"))
+    assert(hit_uri("repo", "repo:emberwild", "emberwild") == .Some("ce://search?q=emberwild&open=repo%3Aemberwild"))
+    assert(hit_uri("doc", "doc:notes/a.md", "a & b") == .Some("ce://search?q=a+%26+b&open=doc%3Anotes%2Fa.md"))
+
+    // Reject empty, dot-only, mismatched prefix, missing colon, unknown kind
+    assert(hit_uri("cell", "cell:", "") == .None)
+    assert(hit_uri("cell", "cell:.", "") == .None)
+    assert(hit_uri("cell", "cell:..", "") == .None)
+    assert(hit_uri("app", "app:...", "") == .None)
+    assert(hit_uri("cell", "cell:---", "") == .None)
+    assert(hit_uri("cell", "repo:emberwild", "") == .None)
+    assert(hit_uri("cell", "nocolon", "") == .None)
+    assert(hit_uri("unknown", "unknown:abc", "") == .None)
+}
+
+// --- URI: is_market_handle ---
+
+test "is_market_handle recognizes marketplace and village handles" {
+    assert(is_market_handle("market"))
+    assert(is_market_handle("MARKET"))
+    assert(is_market_handle("  marketplace  "))
+    assert(is_market_handle("market.ce"))
+    assert(is_market_handle("market.mesh.ce"))
+    assert(is_market_handle("village"))
+    assert(is_market_handle("village.ce"))
+    assert(is_market_handle("village.mesh.ce"))
+    assert(is_market_handle("market.catalog"))
+    assert(is_market_handle("ui.market"))
+    assert(is_market_handle("market.register"))
+
+    assert(!is_market_handle(""))
+    assert(!is_market_handle("google.com"))
+    assert(!is_market_handle("market.evil.com"))
+    assert(!is_market_handle("foreman"))
+}
+
+// --- Tabs: LRU sleep scheduler ---
+
+test "pick_tabs_to_suspend evicts oldest live tabs first and never active tab" {
+    let tabs: [TabSlot; 5] = [
+        TabSlot { id: 1u32, live: true, last_used_ms: 100u64 }
+        TabSlot { id: 2u32, live: false, last_used_ms: 50u64 }
+        TabSlot { id: 3u32, live: true, last_used_ms: 200u64 }
+        TabSlot { id: 4u32, live: true, last_used_ms: 300u64 }
+        TabSlot { id: 5u32, live: true, last_used_ms: 400u64 }
+    ]
+    // Active=5, max_live=3 => room=2 others, 3 live others (1,3,4) => evict [1]
+    let ev1: Vec<u32> = pick_tabs_to_suspend(tabs, 5u32, 3u64)
+    assert(ev1.len() == 1u64 && ev1[0u64] == 1u32)
+
+    // Active=6 (new tab), max_live=3 => room=2 others, 4 live others (1,3,4,5) => evict [1, 3]
+    let ev2: Vec<u32> = pick_tabs_to_suspend(tabs, 6u32, 3u64)
+    assert(ev2.len() == 2u64 && ev2[0u64] == 1u32 && ev2[1u64] == 3u32)
+
+    // Large max_live => evict none
+    let ev3: Vec<u32> = pick_tabs_to_suspend(tabs, 1u32, 20u64)
+    assert(ev3.is_empty())
+
+    // max_live=1 => evict all live others except active=4 => [1, 3, 5]
+    let ev4: Vec<u32> = pick_tabs_to_suspend(tabs, 4u32, 1u64)
+    assert(ev4.len() == 3u64 && ev4[0u64] == 1u32 && ev4[1u64] == 3u32 && ev4[2u64] == 5u32)
+}
+
+test "pick_tabs_to_suspend tie-breaks by ascending id and zero-alloc variant matches" {
+    let tabs: [TabSlot; 4] = [
+        TabSlot { id: 30u32, live: true, last_used_ms: 500u64 }
+        TabSlot { id: 10u32, live: true, last_used_ms: 500u64 }
+        TabSlot { id: 20u32, live: true, last_used_ms: 500u64 }
+        TabSlot { id: 40u32, live: true, last_used_ms: 900u64 }
+    ]
+    let ev: Vec<u32> = pick_tabs_to_suspend(tabs, 40u32, 2u64)
+    assert(ev.len() == 2u64 && ev[0u64] == 10u32 && ev[1u64] == 20u32)
+
+    let out: [u32; 4] = [0u32; 4]
+    let n: u32 = zero_alloc_suspend(tabs, 40u32, 2u64, mut out)
+    assert(n == 2u32)
+    assert(out[0u64] == 10u32 && out[1u64] == 20u32)
+}
+
+// --- Omnibox: scorer and ranker ---
+
+test "rank_omnibox orders exact prefix > title match > URL substring and deduplicates" {
+    let items: [SuggestionInput; 6] = [
+        SuggestionInput {
+            kind: .History
+            uri: "https://docs.example.com/guide/foreman-overview"
+            title: "Docs Guide"
+            visit_count: 50u32
+        }
+        SuggestionInput {
+            kind: .Bookmark
+            uri: "https://apps.example.com/ops"
+            title: "Foreman Operations Dashboard"
+            visit_count: 5u32
+        }
+        SuggestionInput {
+            kind: .CeRoute
+            uri: "ce://foreman"
+            title: "Foreman Control Plane"
+            visit_count: 2u32
+        }
+        SuggestionInput {
+            kind: .OpenTab
+            uri: "cell://foreman/"
+            title: "Foreman Live Tab"
+            visit_count: 1u32
+        }
+        SuggestionInput {
+            kind: .CeRoute
+            uri: "ce://foreman-ops"
+            title: "Ops Node"
+            visit_count: 0u32
+        }
+        SuggestionInput {
+            kind: .History
+            uri: "https://unrelated.example.com/"
+            title: "Weather Forecast"
+            visit_count: 100u32
+        }
+    ]
+
+    let ranked: Vec<RankedSuggestion> = rank_omnibox("foreman", items, 10u64)
+    // `cell://foreman/` and `ce://foreman` deduplicate into one (OpenTab wins tie-break)
+    // Unrelated entry is excluded
+    assert(ranked.len() == 4u64)
+    // 1. Exact match (OpenTab `cell://foreman/` beats CeRoute `ce://foreman`)
+    assert(ranked[0u64].kind is .OpenTab)
+    assert(ranked[0u64].uri == "cell://foreman/")
+    // 2. Exact prefix (`ce://foreman-ops`)
+    assert(ranked[1u64].uri == "ce://foreman-ops")
+    // 3. Title match ("Foreman Operations Dashboard")
+    assert(ranked[2u64].uri == "https://apps.example.com/ops")
+    // 4. URL substring (".../foreman-overview")
+    assert(ranked[3u64].uri == "https://docs.example.com/guide/foreman-overview")
+    assert(ranked[0u64].score > ranked[1u64].score)
+    assert(ranked[1u64].score > ranked[2u64].score)
+    assert(ranked[2u64].score > ranked[3u64].score)
+}
+
+test "rank_omnibox respects limit and empty query ordering" {
+    let items: [SuggestionInput; 3] = [
+        SuggestionInput {
+            kind: .History
+            uri: "https://news.example.com/"
+            title: "News"
+            visit_count: 10u32
+        }
+        SuggestionInput {
+            kind: .OpenTab
+            uri: "ce://market"
+            title: "Marketplace"
+            visit_count: 1u32
+        }
+        SuggestionInput {
+            kind: .CeRoute
+            uri: "ce://village"
+            title: "Village"
+            visit_count: 5u32
+        }
+    ]
+    let top2: Vec<RankedSuggestion> = rank_omnibox("", items, 2u64)
+    assert(top2.len() == 2u64)
+    assert(top2[0u64].uri == "ce://market")
+    assert(top2[1u64].uri == "ce://village")
+
+    let empty_lim: Vec<RankedSuggestion> = rank_omnibox("market", items, 0u64)
+    assert(empty_lim.is_empty())
+}
+
+// --- FFI exports smoke test ---
+
+test "ffi exports delegate accurately to Blood core" {
+    let safe_bytes: Vec<u8> = std.bytes.of_str("https://ce-net.com/home")
+    let unsafe_bytes: Vec<u8> = std.bytes.of_str("http://127.0.0.1:7780/")
+    assert(bbc_is_safe_url(safe_bytes.view_of()) == 1u8)
+    assert(bbc_is_safe_url(unsafe_bytes.view_of()) == 0u8)
+
+    let mkt_bytes: Vec<u8> = std.bytes.of_str("market.ce")
+    let other_bytes: Vec<u8> = std.bytes.of_str("example.com")
+    assert(bbc_is_market_handle(mkt_bytes.view_of()) == 1u8)
+    assert(bbc_is_market_handle(other_bytes.view_of()) == 0u8)
+
+    let tabs: [TabSlot; 3] = [
+        TabSlot { id: 1u32, live: true, last_used_ms: 10u64 }
+        TabSlot { id: 2u32, live: true, last_used_ms: 20u64 }
+        TabSlot { id: 3u32, live: true, last_used_ms: 30u64 }
+    ]
+    let out: [u32; 3] = [0u32; 3]
+    let count: u32 = bbc_pick_tabs_to_suspend(tabs, 3u32, 2u64, mut out)
+    assert(count == 1u32 && out[0u64] == 1u32)
+}

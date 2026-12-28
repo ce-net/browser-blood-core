@@ -1,0 +1,417 @@
+namespace browser_blood_core
+
+// URI normalization, slug sanitization, SSRF/URL safety checks, search hit routing,
+// and marketplace handle classification for CE Browser.
+
+priv fn to_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn is_ascii_alnum(b: u8) -> bool {
+    (b >= 48u8 && b <= 57u8) || (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_slug_keep_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 46u8 || b == 45u8 || b == 95u8
+}
+
+priv fn bytes_to_str(b: std.bytes.Bytes) -> str {
+    b.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            "?"
+        }
+    }
+}
+
+pub fn ascii_lower(s: str) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push_byte(to_ascii_lower_byte(s.byte(i)))
+        i += 1u64
+    }
+    bytes_to_str(out)
+}
+
+priv fn is_unreserved_url_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45u8 || b == 95u8 || b == 46u8 || b == 126u8
+}
+
+priv fn hex_upper(nibble: u8) -> u8 {
+    let v: u8 = nibble & 15u8
+    if v < 10u8 { 48u8 + v } else { 55u8 + v }
+}
+
+priv fn percent_encode_bytes(s: str, space_as_plus: bool) -> str {
+    let n: u64 = s.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 8u64)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b == 32u8 && space_as_plus {
+            out.push_byte(43u8)
+        } else if is_unreserved_url_byte(b) {
+            out.push_byte(b)
+        } else {
+            out.push_byte(37u8)
+            out.push_byte(hex_upper(b >> 4u8))
+            out.push_byte(hex_upper(b & 15u8))
+        }
+        i += 1u64
+    }
+    bytes_to_str(out)
+}
+
+/// Sanitize a raw identifier into a lowercase CE slug (`[a-z0-9._-]`),
+/// mapping other bytes to `-` and trimming leading/trailing `-`.
+pub fn clean_slug(s: str) -> str {
+    let trimmed: str = s.trim()
+    let n: u64 = trimmed.len()
+    if n == 0u64 {
+        return ""
+    }
+    let tmp: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = to_ascii_lower_byte(trimmed.byte(i))
+        if is_slug_keep_byte(b) {
+            tmp.push_byte(b)
+        } else {
+            tmp.push_byte(45u8)
+        }
+        i += 1u64
+    }
+    let raw: [u8] = tmp.view_of()
+    let start: u64 = 0u64
+    while start < raw.len() && raw[start] == 45u8 {
+        start += 1u64
+    }
+    let end: u64 = raw.len()
+    while end > start && raw[end - 1u64] == 45u8 {
+        end -= 1u64
+    }
+    if start >= end {
+        return ""
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(end - start)
+    let j: u64 = start
+    while j < end {
+        out.push_byte(raw[j])
+        j += 1u64
+    }
+    bytes_to_str(out)
+}
+
+priv fn all_dots(s: str) -> bool {
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) != 46u8 {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn has_control_or_space(s: str) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b == 127u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn is_private_172(host: str) -> bool {
+    if !host.starts_with("172.") {
+        return false
+    }
+    // Check second octet 16..=31 followed by '.'
+    let rest: view str = host[4u64..host.len()]
+    let dot: u64 = rest.find(".") catch { NotFound { .. } => return false }
+    if dot == 0u64 || dot > 3u64 {
+        return false
+    }
+    let oct_str: view str = rest[0u64..dot]
+    let oct: u64 = std.num.parse_u64(oct_str) catch {
+        std.Malformed { .. } => return false
+        std.Overflow { .. } => return false
+    }
+    oct >= 16u64 && oct <= 31u64
+}
+
+priv fn is_blocked_ipv6_host(host: str) -> bool {
+    // `host` is lowercased and starts with '[' and ends with ']'
+    if host == "[::1]" || host == "[::]" || host == "[0:0:0:0:0:0:0:1]" || host == "[0:0:0:0:0:0:0:0]" {
+        return true
+    }
+    if host.starts_with("[::ffff:127.")
+        || host.starts_with("[::ffff:10.")
+        || host.starts_with("[::ffff:192.168.")
+        || host.starts_with("[::ffff:169.254.")
+        || host.starts_with("[fe80:")
+        || host.starts_with("[fc")
+        || host.starts_with("[fd")
+    {
+        return true
+    }
+    false
+}
+
+/// Returns `true` iff `url` is a safe external `http://` or `https://` URL
+/// that does not target loopback, link-local, or private/internal networks
+/// (`localhost`, `127.*`, `169.254.*`, `10.*`, `192.168.*`, `172.16-31.*`, `0.*`, `[::1]`).
+pub fn is_safe_url(url: str) -> bool {
+    let trimmed: str = url.trim()
+    if trimmed.is_empty() || has_control_or_space(trimmed) {
+        return false
+    }
+    let low: str = ascii_lower(trimmed)
+    let after_scheme: u64 = if low.starts_with("https://") {
+        8u64
+    } else if low.starts_with("http://") {
+        7u64
+    } else {
+        return false
+    }
+    if after_scheme >= low.len() {
+        return false
+    }
+    // Find end of authority: first '/', '?', '#' or '\\'
+    let auth_end: u64 = after_scheme
+    while auth_end < low.len() {
+        let b: u8 = low.byte(auth_end)
+        if b == 47u8 || b == 63u8 || b == 35u8 || b == 92u8 {
+            break
+        }
+        auth_end += 1u64
+    }
+    if auth_end <= after_scheme {
+        return false
+    }
+    // Strip optional userinfo (`user:pass@`) using the LAST '@' in authority
+    let host_start: u64 = after_scheme
+    let k: u64 = after_scheme
+    while k < auth_end {
+        if low.byte(k) == 64u8 {
+            host_start = k + 1u64
+        }
+        k += 1u64
+    }
+    if host_start >= auth_end {
+        return false
+    }
+    // Bracketed IPv6 literal
+    if low.byte(host_start) == 91u8 {
+        let close: u64 = host_start + 1u64
+        while close < auth_end && low.byte(close) != 93u8 {
+            close += 1u64
+        }
+        if close >= auth_end {
+            return false
+        }
+        let ipv6_host: view str = low[host_start..close + 1u64]
+        return !is_blocked_ipv6_host(ipv6_host)
+    }
+    // Split off optional `:port`
+    let host_end: u64 = host_start
+    while host_end < auth_end && low.byte(host_end) != 58u8 {
+        host_end += 1u64
+    }
+    // Strip trailing dots (e.g. `localhost.`)
+    while host_end > host_start && low.byte(host_end - 1u64) == 46u8 {
+        host_end -= 1u64
+    }
+    if host_end <= host_start {
+        return false
+    }
+    let host: view str = low[host_start..host_end]
+    if host == "localhost"
+        || host.ends_with(".localhost")
+        || host.starts_with("127.")
+        || host.starts_with("169.254.")
+        || host.starts_with("10.")
+        || host.starts_with("192.168.")
+        || host.starts_with("0.")
+        || host == "0.0.0.0"
+        || is_private_172(host)
+    {
+        return false
+    }
+    true
+}
+
+priv fn is_known_ce_page(low: str) -> bool {
+    low == "newtab"
+        || low == "home"
+        || low == "foreman"
+        || low == "search"
+        || low == "find"
+        || low == "devices"
+        || low == "ce-scale"
+        || low == "market-oracle"
+        || low == "kenya-ram"
+        || low == "gpu-costs"
+        || low == "signals"
+        || low == "swarm"
+        || low == "boardy"
+        || low == "design-inspiration"
+        || low == "kenya-economics"
+        || low == "kenya-playbook"
+        || low == "dotcell-benchmarks"
+        || low == "silicon"
+        || low == "graph"
+        || low == "cap10b"
+        || low == "pipeline"
+        || low == "apps"
+        || low == "capabilities"
+        || low == "identities"
+        || low == "cells"
+        || low == "manifesto"
+        || low == "artemis"
+        || low == "ce-uri-1"
+}
+
+/// Normalize omnibox / address-bar input into a canonical `ce://` URI:
+/// - empty -> `ce://newtab`
+/// - `cell://...` -> `ce://...`
+/// - `ce://...` / `ce-ref://...` / `about:...` -> preserved
+/// - `https://...` / `http://...` -> `ce://web/...`
+/// - `.ce` domains -> `ce://...`
+/// - bare hosts containing `.` -> `ce://web/...`
+/// - known CE page names & aliases -> `ce://<name>`
+/// - anything else -> `ce://find/<percent-encoded>`
+pub fn normalize_ce_uri(raw: str) -> str {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        return "ce://newtab"
+    }
+    let low: str = ascii_lower(s)
+    if low.starts_with("cell://") {
+        let rest: view str = s[7u64..s.len()]
+        return "ce://$rest"
+    }
+    if low.starts_with("ce://") || low.starts_with("ce-ref://") {
+        return s
+    }
+    if low.starts_with("https://") {
+        let rest: view str = s[8u64..s.len()]
+        return "ce://web/$rest"
+    }
+    if low.starts_with("http://") {
+        let rest: view str = s[7u64..s.len()]
+        return "ce://web/$rest"
+    }
+    if low.starts_with("about:") {
+        return s
+    }
+    if !s.contains(" ") && !s.contains(":") {
+        // Extract host part before '/', '?', '#'
+        let sep: u64 = 0u64
+        while sep < s.len() {
+            let b: u8 = s.byte(sep)
+            if b == 47u8 || b == 63u8 || b == 35u8 {
+                break
+            }
+            sep += 1u64
+        }
+        let host_low: str = ascii_lower(s[0u64..sep].clone())
+        if host_low.ends_with(".ce") && host_low.len() > 3u64 {
+            let rest: view str = s[sep..s.len()]
+            return "ce://${host_low}${rest}"
+        }
+        if s.contains(".") {
+            return "ce://web/$s"
+        }
+    }
+    if !s.contains(" ") {
+        if low == "market" || low == "marketplace" {
+            return "ce://market"
+        }
+        if low == "village" {
+            return "ce://village"
+        }
+        if low == "compute" {
+            return "ce://compute"
+        }
+        if low == "xray" {
+            return "ce://xray"
+        }
+        if low == "vgpu" {
+            return "ce://vgpu"
+        }
+        if low == "launchpad" {
+            return "ce://launchpad"
+        }
+        if low == "accounts" {
+            return "ce://accounts"
+        }
+        if low == "fleet" {
+            return "ce://fleet"
+        }
+        if low == "biz" || low == "biz-os" {
+            return "ce://biz"
+        }
+        if low == "kenya" {
+            return "ce://kenya"
+        }
+        if is_known_ce_page(low) {
+            return "ce://$low"
+        }
+        if low == "youtube" {
+            return "ce://web/www.youtube.com/"
+        }
+    }
+    let enc: str = percent_encode_bytes(s, false)
+    "ce://find/$enc"
+}
+
+/// Convert a local search index hit `(kind, key, q)` into a safe `ce://` URI.
+/// Rejects malformed keys, mismatched prefixes, and empty or dot-only slugs.
+pub fn hit_uri(kind: str, key: str, q: str) -> Option<str> {
+    let colon: u64 = key.find(":") catch { NotFound { .. } => return .None }
+    let prefix: view str = key[0u64..colon]
+    let id: view str = key[colon + 1u64..key.len()]
+    if prefix != kind || id.is_empty() {
+        return .None
+    }
+    if kind == "cell" || kind == "app" {
+        let slug: str = clean_slug(id)
+        if slug.is_empty() || all_dots(slug) {
+            return .None
+        }
+        return .Some("ce://$slug")
+    }
+    if kind == "repo" || kind == "doc" {
+        let enc_q: str = percent_encode_bytes(q, true)
+        let enc_key: str = percent_encode_bytes(key, true)
+        return .Some("ce://search?q=${enc_q}&open=${enc_key}")
+    }
+    .None
+}
+
+/// Returns `true` iff `host` is a recognized CE Open Marketplace / Village handle.
+pub fn is_market_handle(host: str) -> bool {
+    let low: str = ascii_lower(host.trim())
+    low == "market"
+        || low == "marketplace"
+        || low == "market.ce"
+        || low == "market.mesh.ce"
+        || low == "marketplace.ce"
+        || low == "village"
+        || low == "village.ce"
+        || low == "village.mesh.ce"
+        || low == "market.catalog"
+        || low == "ui.market"
+        || low == "market.register"
+}

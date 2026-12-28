@@ -1,0 +1,27 @@
+namespace browser_blood_core
+
+// Clean C ABI exports (`bbc_*`) for drop-in staticlib / cdylib linking from Rust (CE Browser).
+// Every entry delegates directly to pure Blood core functions so there is zero
+// duplication between Blood VM tests and the Rust FFI surface.
+
+@export("bbc_is_safe_url")
+pub fn bbc_is_safe_url(url_utf8: [u8]) -> u8 {
+    let s: str = std.text.from_utf8_slice(url_utf8) catch { std.Malformed { .. } => return 0u8 }
+    if is_safe_url(s) { 1u8 } else { 0u8 }
+}
+
+@export("bbc_is_market_handle")
+pub fn bbc_is_market_handle(host_utf8: [u8]) -> u8 {
+    let s: str = std.text.from_utf8_slice(host_utf8) catch { std.Malformed { .. } => return 0u8 }
+    if is_market_handle(s) { 1u8 } else { 0u8 }
+}
+
+@export("bbc_pick_tabs_to_suspend")
+pub fn bbc_pick_tabs_to_suspend(
+    tabs: [TabSlot],
+    active_tab_id: u32,
+    max_live: u64,
+    mut out_ids: [u32],
+) -> u32 {
+    pick_tabs_to_suspend_into(tabs, active_tab_id, max_live, mut out_ids)
+}

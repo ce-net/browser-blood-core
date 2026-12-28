@@ -1,0 +1,13 @@
+.blood/
+dist/
+include/
+*.a
+*.so
+*.dylib
+*.exe
+*.dll
+*.pdb
+*.lib
+*.exp
+*.o
+*.obj

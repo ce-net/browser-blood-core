@@ -1,0 +1,209 @@
+namespace browser_blood_core
+
+// Fast omnibox suggestion scorer and ranker across open tabs, `ce://` routes,
+// bookmarks, and browsing history.
+// Guarantees strict tier ordering:
+//   exact match > exact prefix > title match > URL substring
+// with canonical URI deduplication (highest-scoring entry wins).
+
+@derive(Copy)
+pub enum SuggestionKind {
+    OpenTab
+    CeRoute
+    Bookmark
+    History
+}
+
+pub struct SuggestionInput {
+    pub kind: SuggestionKind
+    pub uri: str
+    pub title: str
+    pub visit_count: u32
+}
+
+pub struct RankedSuggestion {
+    pub kind: SuggestionKind
+    pub uri: str
+    pub title: str
+    pub score: u32
+}
+
+priv fn kind_priority(k: SuggestionKind) -> u32 {
+    match k {
+        .OpenTab => 40u32
+        .CeRoute => 30u32
+        .Bookmark => 20u32
+        .History => 10u32
+    }
+}
+
+priv fn strip_scheme_for_match(low_uri: str) -> view str {
+    let rest: view str = if low_uri.starts_with("ce://web/") {
+        low_uri[9u64..low_uri.len()]
+    } else if low_uri.starts_with("https://") {
+        low_uri[8u64..low_uri.len()]
+    } else if low_uri.starts_with("http://") {
+        low_uri[7u64..low_uri.len()]
+    } else if low_uri.starts_with("cell://") {
+        low_uri[7u64..low_uri.len()]
+    } else if low_uri.starts_with("ce://") {
+        low_uri[5u64..low_uri.len()]
+    } else {
+        low_uri[0u64..low_uri.len()]
+    }
+    let no_www: view str = if rest.starts_with("www.") {
+        rest[4u64..rest.len()]
+    } else {
+        rest
+    }
+    let end: u64 = no_www.len()
+    while end > 0u64 && no_www.byte(end - 1u64) == 47u8 {
+        end -= 1u64
+    }
+    no_www[0u64..end]
+}
+
+priv fn canonical_dedup_key(uri: str) -> str {
+    let low: str = ascii_lower(uri.trim())
+    let norm: str = if low.starts_with("cell://") {
+        let rest: view str = low[7u64..low.len()]
+        "ce://$rest"
+    } else {
+        low
+    }
+    let end: u64 = norm.len()
+    while end > 0u64 && norm.byte(end - 1u64) == 47u8 {
+        // Don't strip the slashes of `ce://` or `https://`
+        if end >= 3u64 && norm.byte(end - 2u64) == 47u8 && norm.byte(end - 3u64) == 58u8 {
+            break
+        }
+        end -= 1u64
+    }
+    norm[0u64..end].clone()
+}
+
+priv fn has_word_boundary_match(haystack: str, needle: str) -> bool {
+    if needle.is_empty() {
+        return false
+    }
+    let pos: u64 = 0u64
+    while pos < haystack.len() {
+        let hit: u64 = haystack.find_from(needle, pos) catch { NotFound { .. } => return false }
+        if hit == 0u64 {
+            return true
+        }
+        let prev: u8 = haystack.byte(hit - 1u64)
+        if prev == 32u8 || prev == 45u8 || prev == 95u8 || prev == 47u8 || prev == 46u8 || prev == 58u8 {
+            return true
+        }
+        pos = hit + 1u64
+    }
+    false
+}
+
+/// Score a single omnibox suggestion against `query`.
+/// Returns `0` when `query` is non-empty and does not match.
+/// Tier hierarchy (disjoint bands so tie-breakers never invert tiers):
+/// - Exact URI / host match: `1000..1065`
+/// - Exact prefix on URI / stripped host: `800..865`
+/// - Title prefix match: `650..715`
+/// - Title word-boundary match: `550..615`
+/// - Title substring match: `500..565`
+/// - URL substring match: `300..365`
+pub fn score_suggestion(query: str, item: SuggestionInput) -> u32 {
+    let q: str = ascii_lower(query.trim())
+    let kind_bonus: u32 = kind_priority(item.kind)
+    let visit_bonus: u32 = if item.visit_count > 25u32 { 25u32 } else { item.visit_count }
+    if q.is_empty() {
+        return 100u32 + kind_bonus + visit_bonus
+    }
+    let uri_low: str = ascii_lower(item.uri.trim())
+    let stripped: view str = strip_scheme_for_match(uri_low)
+    let title_low: str = ascii_lower(item.title.trim())
+
+    let base: u32 = if uri_low == q || stripped == q {
+        1000u32
+    } else if uri_low.starts_with(q) || stripped.starts_with(q) {
+        800u32
+    } else if title_low.starts_with(q) {
+        650u32
+    } else if has_word_boundary_match(title_low, q) {
+        550u32
+    } else if title_low.contains(q) {
+        500u32
+    } else if uri_low.contains(q) {
+        300u32
+    } else {
+        0u32
+    }
+
+    if base == 0u32 {
+        0u32
+    } else {
+        base + kind_bonus + visit_bonus
+    }
+}
+
+priv fn cmp_ranked(a: RankedSuggestion, b: RankedSuggestion) -> Ordering {
+    if a.score > b.score {
+        .Less
+    } else if a.score < b.score {
+        .Greater
+    } else {
+        let pa: u32 = kind_priority(a.kind)
+        let pb: u32 = kind_priority(b.kind)
+        if pa > pb {
+            .Less
+        } else if pa < pb {
+            .Greater
+        } else if a.uri < b.uri {
+            .Less
+        } else if a.uri > b.uri {
+            .Greater
+        } else {
+            .Equal
+        }
+    }
+}
+
+/// Score, deduplicate (keeping highest-scoring entry per canonical URI),
+/// sort deterministically, and return up to `limit` ranked omnibox suggestions.
+pub fn rank_omnibox(query: str, items: [SuggestionInput], limit: u64) -> Vec<RankedSuggestion> {
+    if limit == 0u64 || items.is_empty() {
+        return []
+    }
+    let best_by_key: Map<str, RankedSuggestion> = Map.new()
+    let i: u64 = 0u64
+    while i < items.len() {
+        let item: SuggestionInput = items[i].clone()
+        let sc: u32 = score_suggestion(query, item)
+        if sc > 0u32 {
+            let key: str = canonical_dedup_key(item.uri)
+            let cand: RankedSuggestion = RankedSuggestion {
+                kind: item.kind
+                uri: item.uri
+                title: item.title
+                score: sc
+            }
+            if best_by_key.get_view(key) is .Some(prev) {
+                if cmp_ranked(cand, prev) is .Less {
+                    best_by_key.insert(move key, move cand)
+                }
+            } else {
+                best_by_key.insert(move key, move cand)
+            }
+        }
+        i += 1u64
+    }
+
+    let ranked: Vec<RankedSuggestion> = Vec.with_capacity<RankedSuggestion>(best_by_key.len())
+    best_by_key.for_each { _k, v =>
+        ranked.push(v.clone())
+    }
+    ranked.sort_by { a, b => cmp_ranked(a, b) }
+    if ranked.len() > limit {
+        ranked.slice(0u64, limit)
+    } else {
+        ranked
+    }
+}

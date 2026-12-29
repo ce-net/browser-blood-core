@@ -2,6 +2,14 @@
 
 All notable changes to `browser-blood-core` (`browser_blood_core`) are documented in this file.
 
+## [0.2.0] - 2026-12-28
+
+### Added
+- **`uri.blood`**: Added `resolve_web_target` and `is_direct_web_input` for unrestricted direct open-web navigation (`https://`, explicit `http://`, bare public domains including colons in paths/queries, and `host:port`), while keeping dangerous schemes (`javascript:`, `file:`, `data:`) safely routed to search and preserving strict SSRF protection in `is_safe_url`.
+- **`uri.blood`**: Updated `normalize_ce_uri` to preserve explicit `http://` and local/LAN `host:port` via `ce://web/http/...` instead of forcing HTTPS, and to handle bare domains with colons in path/query (`en.wikipedia.org/wiki/Portal:Science`, `github.com/issues?q=is:open`).
+- **`ffi.blood` & `bindings/browser_blood_core.rs`**: Exported `bbc_is_direct_web_input` C-ABI symbol and safe Rust wrapper `is_direct_web_input`.
+- Added unit tests in `src/tests.blood` covering open-web URLs, domains, `host:port`, and FFI parity (15/15 VM + native tests passing, 0 lint findings).
+
 ## [0.1.0] - 2026-12-28
 
 ### Security Hardening (`a2f60a3`)

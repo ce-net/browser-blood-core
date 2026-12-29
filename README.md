@@ -27,12 +27,12 @@ blood test --engine vm && blood check && blood lint
 
 | Module | Key Types & Functions | Responsibility |
 | --- | --- | --- |
-| `src/uri.blood` | `clean_slug`, `is_safe_url`, `normalize_ce_uri`, `hit_uri`, `is_market_handle` | Full WHATWG IPv4/IPv6 SSRF guard, control-char rejection & `ce://` URI normalization |
+| `src/uri.blood` | `clean_slug`, `is_safe_url`, `resolve_web_target`, `is_direct_web_input`, `normalize_ce_uri`, `hit_uri`, `is_market_handle` | Full WHATWG IPv4/IPv6 SSRF guard, unrestricted direct open-web URL/domain/`host:port` classifier, control-char rejection & `ce://` URI normalization |
 | `src/html.blood` | `html_escape`, `percent_decode` | Single-pass HTML escaping & safe percent decoding |
 | `src/omnibox.blood` | `SuggestionKind`, `SuggestionInput`, `RankedSuggestion`, `score_suggestion`, `rank_omnibox` | Tiered omnibox ranking & canonical URI deduplication |
 | `src/tabs.blood` | `TabSlot`, `pick_tabs_to_suspend`, `pick_tabs_to_suspend_into` | LRU tab sleep scheduler with zero-allocation `@budget(max_heap_allocs: 0)` path |
-| `src/ffi.blood` | `bbc_is_safe_url`, `bbc_is_market_handle`, `bbc_pick_tabs_to_suspend` | C-ABI `@export` surface (`ffi: Ffi { symbols: ["bbc_*"] }`) |
-| `src/tests.blood` | 14 VM unit & adversarial tests | Full coverage of SSRF bypasses, HTML escaping, omnibox ranking, tab suspension & FFI |
+| `src/ffi.blood` | `bbc_is_safe_url`, `bbc_is_market_handle`, `bbc_is_direct_web_input`, `bbc_pick_tabs_to_suspend` | C-ABI `@export` surface (`ffi: Ffi { symbols: ["bbc_*"] }`) |
+| `src/tests.blood` | 15 VM + native unit & adversarial tests | Full coverage of SSRF bypasses, open-web direct navigation, HTML escaping, omnibox ranking, tab suspension & FFI |
 
 ## FFI & Integration Guide
 

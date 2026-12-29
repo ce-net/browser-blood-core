@@ -16,6 +16,12 @@ pub fn bbc_is_market_handle(host_utf8: [u8]) -> u8 {
     if is_market_handle(s) { 1u8 } else { 0u8 }
 }
 
+@export("bbc_is_direct_web_input")
+pub fn bbc_is_direct_web_input(input_utf8: [u8]) -> u8 {
+    let s: str = std.text.from_utf8_slice(input_utf8) catch { std.Malformed { .. } => return 0u8 }
+    if is_direct_web_input(s) { 1u8 } else { 0u8 }
+}
+
 @export("bbc_pick_tabs_to_suspend")
 pub fn bbc_pick_tabs_to_suspend(
     tabs: [TabSlot],

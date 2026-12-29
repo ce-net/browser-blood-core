@@ -618,14 +618,284 @@ priv fn has_control_char(s: str) -> bool {
     false
 }
 
+priv fn is_ascii_alpha(b: u8) -> bool {
+    (b >= 65u8 && b <= 90u8) || (b >= 97u8 && b <= 122u8)
+}
+
+priv fn is_ascii_digit(b: u8) -> bool {
+    b >= 48u8 && b <= 57u8
+}
+
+priv fn is_valid_host_byte(b: u8) -> bool {
+    is_ascii_alnum(b) || b == 45u8 || b == 46u8
+}
+
+priv fn is_valid_domain_or_ip(host: str) -> bool {
+    let n: u64 = host.len()
+    if n == 0u64 || host.byte(0u64) == 46u8 || host.byte(n - 1u64) == 46u8 {
+        return false
+    }
+    let last_dot: u64 = n
+    let prev_dot: bool = false
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = host.byte(i)
+        if !is_valid_host_byte(b) {
+            return false
+        }
+        if b == 46u8 {
+            if prev_dot {
+                return false
+            }
+            prev_dot = true
+            last_dot = i
+        } else {
+            prev_dot = false
+        }
+        i += 1u64
+    }
+    if last_dot >= n {
+        return false
+    }
+    // Check TLD (either >=2 ASCII letters like `.com`/`.se`/`.ce`, or valid dotted IPv4 like `127.0.0.1`)
+    let tld: view str = host[last_dot + 1u64..n]
+    if tld.len() >= 2u64 {
+        let all_alpha: bool = true
+        let j: u64 = 0u64
+        while j < tld.len() {
+            if !is_ascii_alpha(tld.byte(j)) {
+                all_alpha = false
+                break
+            }
+            j += 1u64
+        }
+        if all_alpha {
+            return true
+        }
+    }
+    // Punycode TLD (`xn--...`)
+    if tld.len() >= 5u64 && tld.starts_with("xn--") {
+        return true
+    }
+    // Numeric dotted IPv4 literal
+    parse_dotted_ipv4_strict(host) is .Some(_)
+}
+
+priv fn is_local_or_lan_host(host_low: str) -> bool {
+    let trimmed: str = if host_low.ends_with(".") && host_low.len() > 1u64 {
+        host_low[0u64..host_low.len() - 1u64].clone()
+    } else {
+        host_low.clone()
+    }
+    if trimmed == "localhost" || trimmed.ends_with(".localhost") {
+        return true
+    }
+    if trimmed.starts_with("[") && trimmed.ends_with("]") {
+        return is_blocked_ipv6_host(trimmed)
+    }
+    is_blocked_ipv4_host(trimmed)
+}
+
+/// Extract lowercased host and authority end index from a bare host or `host:port[/path]` input
+/// (no scheme, no spaces, no control chars). Rejects schemes like `javascript:`, `data:`, `file:`.
+priv fn extract_bare_authority(s: str) -> Option<(str, u64)> {
+    if s.is_empty() || s.contains(" ") || has_control_char(s) {
+        return .None
+    }
+    let sep: u64 = 0u64
+    while sep < s.len() {
+        let b: u8 = s.byte(sep)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            break
+        }
+        sep += 1u64
+    }
+    if sep == 0u64 {
+        return .None
+    }
+    let auth: view str = s[0u64..sep]
+    // Bracketed IPv6 literal with optional `:port` (e.g. `[::1]:8080/status`)
+    if auth.byte(0u64) == 91u8 {
+        let close: u64 = 1u64
+        while close < auth.len() && auth.byte(close) != 93u8 {
+            close += 1u64
+        }
+        if close >= auth.len() {
+            return .None
+        }
+        let after: u64 = close + 1u64
+        if after < auth.len() {
+            if auth.byte(after) != 58u8 {
+                return .None
+            }
+            if !is_valid_port_str(auth[after + 1u64..auth.len()]) {
+                return .None
+            }
+        }
+        let inner: str = ascii_lower(auth[1u64..close].clone())
+        if parse_ipv6_groups(inner) is .None {
+            return .None
+        }
+        let bracketed: str = ascii_lower(auth[0u64..close + 1u64].clone())
+        return .Some((bracketed, sep))
+    }
+
+    // Optional `:port` inside authority ONLY (colons after `/`, `?`, `#` are allowed in paths/queries!)
+    let colon: u64 = auth.find(":") catch { NotFound { .. } => auth.len() }
+    let has_port: bool = colon < auth.len()
+    let host_part: str = if has_port {
+        let port_part: view str = auth[colon + 1u64..auth.len()]
+        if !is_valid_port_str(port_part) {
+            // Rejects `javascript:alert(1)`, `data:text/html,...`, `file:///...`, `about:blank`
+            return .None
+        }
+        ascii_lower(auth[0u64..colon].clone())
+    } else {
+        ascii_lower(auth.clone())
+    }
+    if host_part == "localhost" && has_port {
+        return .Some((host_part, sep))
+    }
+    if is_valid_domain_or_ip(host_part) {
+        return .Some((host_part, sep))
+    }
+    // Single-digit / non-TLD dotted host with explicit port (e.g., `myhost.local:8080` already passed above)
+    let all_digits_host: bool = !host_part.is_empty() && {
+        let ok: bool = true
+        let k: u64 = 0u64
+        while k < host_part.len() {
+            if !is_ascii_digit(host_part.byte(k)) {
+                ok = false
+                break
+            }
+            k += 1u64
+        }
+        ok
+    }
+    if all_digits_host {
+        return .None
+    }
+    .None
+}
+
+priv fn resolve_web_bridge_rest(rest: view str) -> Option<str> {
+    let r: str = rest.trim()
+    if r.is_empty() || has_control_or_space(r) {
+        return .None
+    }
+    let low: str = ascii_lower(r)
+    if low.starts_with("http://") {
+        let after: view str = r[7u64..r.len()]
+        if after.is_empty() { return .None }
+        return .Some("http://$after")
+    }
+    if low.starts_with("https://") {
+        let after: view str = r[8u64..r.len()]
+        if after.is_empty() { return .None }
+        return .Some("https://$after")
+    }
+    if low.starts_with("http/") {
+        let after: view str = r[5u64..r.len()]
+        if after.is_empty() { return .None }
+        return .Some("http://$after")
+    }
+    if low.starts_with("https/") {
+        let after: view str = r[6u64..r.len()]
+        if after.is_empty() { return .None }
+        return .Some("https://$after")
+    }
+    // Extract bare host (without port) to decide default scheme: http for local/LAN/mesh, https for public web
+    let sep: u64 = 0u64
+    while sep < r.len() {
+        let b: u8 = r.byte(sep)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            break
+        }
+        sep += 1u64
+    }
+    if sep == 0u64 {
+        return .None
+    }
+    let auth: view str = r[0u64..sep]
+    let host_only: str = if auth.byte(0u64) == 91u8 {
+        let close: u64 = 1u64
+        while close < auth.len() && auth.byte(close) != 93u8 {
+            close += 1u64
+        }
+        if close < auth.len() {
+            ascii_lower(auth[0u64..close + 1u64].clone())
+        } else {
+            ascii_lower(auth.clone())
+        }
+    } else {
+        let c: u64 = auth.find(":") catch { NotFound { .. } => auth.len() }
+        ascii_lower(auth[0u64..c].clone())
+    }
+    if is_local_or_lan_host(host_only) {
+        .Some("http://$r")
+    } else {
+        .Some("https://$r")
+    }
+}
+
+/// Resolve any direct open-web user input (`https://...`, `http://...`, `ce://web/...`,
+/// bare public domains like `github.com` / `skatteverket.se`, or `host:port` like `localhost:3000`)
+/// into its concrete `http://` or `https://` navigation URL.
+/// Returns `.None` for `ce://` mesh apps, `.ce` domains, dangerous schemes (`javascript:`, `file:`,
+/// `data:`), empty strings, and plain search queries.
+pub fn resolve_web_target(raw: str) -> Option<str> {
+    let s: str = raw.trim()
+    if s.is_empty() || has_control_or_space(s) {
+        return .None
+    }
+    let low: str = ascii_lower(s)
+    if low.starts_with("https://") {
+        let rest: view str = s[8u64..s.len()]
+        if rest.is_empty() { return .None }
+        return .Some("https://$rest")
+    }
+    if low.starts_with("http://") {
+        let rest: view str = s[7u64..s.len()]
+        if rest.is_empty() { return .None }
+        return .Some("http://$rest")
+    }
+    if low.starts_with("ce://web/") {
+        return resolve_web_bridge_rest(s[9u64..s.len()])
+    }
+    if low.starts_with("cell://web/") {
+        return resolve_web_bridge_rest(s[11u64..s.len()])
+    }
+    if low.starts_with("ce://") || low.starts_with("cell://") || low.starts_with("ce-ref://") || low.starts_with("about:") {
+        return .None
+    }
+    let .Some((host_low, _sep)) = extract_bare_authority(s) else {
+        return .None
+    }
+    if host_low.ends_with(".ce") && host_low.len() > 3u64 {
+        return .None
+    }
+    if is_local_or_lan_host(host_low) {
+        .Some("http://$s")
+    } else {
+        .Some("https://$s")
+    }
+}
+
+/// Returns `true` iff `raw` is a direct open-web URL or bare domain/host:port suitable
+/// for immediate open-web navigation (zero artificial blocking of `https://`, `http://`, or domains).
+pub fn is_direct_web_input(raw: str) -> bool {
+    resolve_web_target(raw) is .Some(_)
+}
+
 /// Normalize omnibox / address-bar input into a canonical `ce://` URI:
 /// - empty -> `ce://newtab`
 /// - inputs with ASCII control characters -> percent-encoded `ce://find/...`
 /// - `cell://...` -> `ce://...`
 /// - `ce://...` / `ce-ref://...` / `about:...` -> preserved
-/// - `https://...` / `http://...` -> `ce://web/...`
+/// - `https://...` -> `ce://web/...`
+/// - `http://...` -> `ce://web/http/...` (preserves explicit `http://` without forcing HTTPS!)
 /// - `.ce` domains -> `ce://...`
-/// - bare hosts containing `.` -> `ce://web/...`
+/// - bare hosts & `host:port` (including `:` in paths/queries) -> `ce://web/...` (or `ce://web/http/...` for local/LAN)
 /// - known CE page names & aliases -> `ce://<name>`
 /// - anything else -> `ce://find/<percent-encoded>`
 pub fn normalize_ce_uri(raw: str) -> str {
@@ -651,29 +921,20 @@ pub fn normalize_ce_uri(raw: str) -> str {
     }
     if low.starts_with("http://") {
         let rest: view str = s[7u64..s.len()]
-        return "ce://web/$rest"
+        return "ce://web/http/$rest"
     }
     if low.starts_with("about:") {
         return s
     }
-    if !s.contains(" ") && !s.contains(":") {
-        // Extract host part before '/', '?', '#'
-        let sep: u64 = 0u64
-        while sep < s.len() {
-            let b: u8 = s.byte(sep)
-            if b == 47u8 || b == 63u8 || b == 35u8 {
-                break
-            }
-            sep += 1u64
-        }
-        let host_low: str = ascii_lower(s[0u64..sep].clone())
+    if extract_bare_authority(s) is .Some((host_low, sep)) {
         if host_low.ends_with(".ce") && host_low.len() > 3u64 {
             let rest: view str = s[sep..s.len()]
             return "ce://${host_low}${rest}"
         }
-        if s.contains(".") {
-            return "ce://web/$s"
+        if is_local_or_lan_host(host_low) {
+            return "ce://web/http/$s"
         }
+        return "ce://web/$s"
     }
     if !s.contains(" ") {
         if low == "market" || low == "marketplace" {
@@ -705,6 +966,12 @@ pub fn normalize_ce_uri(raw: str) -> str {
         }
         if low == "kenya" {
             return "ce://kenya"
+        }
+        if low == "bookmarks" {
+            return "ce://bookmarks"
+        }
+        if low == "history" {
+            return "ce://history"
         }
         if is_known_ce_page(low) {
             return "ce://$low"

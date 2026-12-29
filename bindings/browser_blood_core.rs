@@ -20,6 +20,7 @@ const _: () = {
 extern "C" {
     pub fn bbc_is_safe_url(url_ptr: *const u8, url_len: usize) -> u8;
     pub fn bbc_is_market_handle(host_ptr: *const u8, host_len: usize) -> u8;
+    pub fn bbc_is_direct_web_input(input_ptr: *const u8, input_len: usize) -> u8;
     pub fn bbc_pick_tabs_to_suspend(
         tabs_ptr: *const TabSlot,
         tabs_len: usize,
@@ -63,6 +64,14 @@ pub fn is_safe_url(url: &str) -> bool {
 pub fn is_market_handle(host: &str) -> bool {
     let (ptr, len) = slice_ptr(host.as_bytes());
     unsafe { bbc_is_market_handle(ptr, len) != 0 }
+}
+
+/// Returns `true` iff `input` is a direct open-web URL, bare public domain,
+/// or `host:port` suitable for immediate open-web navigation.
+#[inline]
+pub fn is_direct_web_input(input: &str) -> bool {
+    let (ptr, len) = slice_ptr(input.as_bytes());
+    unsafe { bbc_is_direct_web_input(ptr, len) != 0 }
 }
 
 /// Zero-allocation LRU tab sleep scheduler. Writes up to `out_ids.len()`

@@ -64,17 +64,61 @@ test "normalize_ce_uri handles empty, schemes, .ce domains, known pages, and sea
     assert(normalize_ce_uri("ce://foreman#spend") == "ce://foreman#spend")
     assert(normalize_ce_uri("ce-ref://abc123") == "ce-ref://abc123")
     assert(normalize_ce_uri("https://github.com/ce-net") == "ce://web/github.com/ce-net")
-    assert(normalize_ce_uri("http://example.org/a") == "ce://web/example.org/a")
+    assert(normalize_ce_uri("http://example.org/a") == "ce://web/http/example.org/a")
     assert(normalize_ce_uri("about:blank") == "about:blank")
     assert(normalize_ce_uri("myshop.ce/cart") == "ce://myshop.ce/cart")
     assert(normalize_ce_uri("ACCOUNTS.MESH.CE") == "ce://accounts.mesh.ce")
     assert(normalize_ce_uri("example.com/docs") == "ce://web/example.com/docs")
+    assert(normalize_ce_uri("en.wikipedia.org/wiki/Portal:Science") == "ce://web/en.wikipedia.org/wiki/Portal:Science")
+    assert(normalize_ce_uri("github.com/issues?q=is:open") == "ce://web/github.com/issues?q=is:open")
+    assert(normalize_ce_uri("localhost:3000/app") == "ce://web/http/localhost:3000/app")
+    assert(normalize_ce_uri("192.168.1.1:8080/status") == "ce://web/http/192.168.1.1:8080/status")
+    assert(normalize_ce_uri("example.com:8080/api") == "ce://web/example.com:8080/api")
+    assert(normalize_ce_uri("javascript:alert(1)").starts_with("ce://find/"))
     assert(normalize_ce_uri("market") == "ce://market")
     assert(normalize_ce_uri("marketplace") == "ce://market")
     assert(normalize_ce_uri("village") == "ce://village")
     assert(normalize_ce_uri("biz-os") == "ce://biz")
     assert(normalize_ce_uri("youtube") == "ce://web/www.youtube.com/")
     assert(normalize_ce_uri("hello world") == "ce://find/hello%20world")
+}
+
+test "resolve_web_target and is_direct_web_input support open web URLs, domains, and host:port cleanly" {
+    assert(resolve_web_target("https://github.com/ce-net") == .Some("https://github.com/ce-net"))
+    assert(resolve_web_target("HTTPS://YOUTUBE.COM/watch?v=1") == .Some("https://YOUTUBE.COM/watch?v=1"))
+    assert(resolve_web_target("http://neverssl.com/") == .Some("http://neverssl.com/"))
+    assert(resolve_web_target("http://192.168.1.1:8080/admin") == .Some("http://192.168.1.1:8080/admin"))
+    assert(resolve_web_target("skatteverket.se") == .Some("https://skatteverket.se"))
+    assert(resolve_web_target("news.ycombinator.com") == .Some("https://news.ycombinator.com"))
+    assert(resolve_web_target("en.wikipedia.org/wiki/Portal:Science") == .Some("https://en.wikipedia.org/wiki/Portal:Science"))
+    assert(resolve_web_target("localhost:3000/test") == .Some("http://localhost:3000/test"))
+    assert(resolve_web_target("127.0.0.1:7780/ce/everbrick/") == .Some("http://127.0.0.1:7780/ce/everbrick/"))
+    assert(resolve_web_target("ce://web/http/neverssl.com/") == .Some("http://neverssl.com/"))
+    assert(resolve_web_target("ce://web/github.com/ce-net") == .Some("https://github.com/ce-net"))
+
+    assert(is_direct_web_input("github.com"))
+    assert(is_direct_web_input("https://skatteverket.se"))
+    assert(is_direct_web_input("http://example.com"))
+    assert(is_direct_web_input("localhost:3000"))
+
+    // Non-web inputs must NOT be misclassified as open-web URLs
+    assert(!is_direct_web_input(""))
+    assert(!is_direct_web_input("ce://emberwild"))
+    assert(!is_direct_web_input("myshop.ce/cart"))
+    assert(!is_direct_web_input("emberwild game"))
+    assert(!is_direct_web_input("javascript:alert(1)"))
+    assert(!is_direct_web_input("file:///etc/passwd"))
+    assert(!is_direct_web_input("data:text/html,<h1>x</h1>"))
+    assert(!is_direct_web_input("v0.0.23"))
+    assert(!is_direct_web_input("3.14"))
+
+    // FFI export matches pure Blood core
+    let web_bytes: Vec<u8> = std.bytes.of_str("skatteverket.se")
+    let ce_bytes: Vec<u8> = std.bytes.of_str("ce://emberwild")
+    let js_bytes: Vec<u8> = std.bytes.of_str("javascript:alert(1)")
+    assert(bbc_is_direct_web_input(web_bytes.view_of()) == 1u8)
+    assert(bbc_is_direct_web_input(ce_bytes.view_of()) == 0u8)
+    assert(bbc_is_direct_web_input(js_bytes.view_of()) == 0u8)
 }
 
 // --- URI: hit_uri ---

@@ -38,9 +38,11 @@ pub fn bbc_pick_tabs_to_suspend(
 pub fn bbc_shield_check(host_utf8: [u8], path_utf8: [u8], flags: u8) -> u8 {
     let host: str = std.text.from_utf8_slice(host_utf8) catch { std.Malformed { .. } => return 0u8 }
     let path: str = std.text.from_utf8_slice(path_utf8) catch { std.Malformed { .. } => return 0u8 }
-    let is_third_party: bool = (flags & 1u8) != 0u8
-    let is_ce_native: bool = (flags & 2u8) != 0u8
-    let d: ShieldDecision = check_request_shield(host, path, is_third_party, is_ce_native)
+    let ctx: ShieldContext = ShieldContext {
+        is_third_party: (flags & 1u8) != 0u8
+        is_ce_native: (flags & 2u8) != 0u8
+    }
+    let d: ShieldDecision = check_request_shield(host, path, ctx)
     match d {
         ShieldDecision.Allow => 0u8,
         ShieldDecision.BlockTracker => 1u8,
@@ -67,4 +69,181 @@ pub fn bbc_css_rule_count(css_utf8: [u8]) -> u64 {
     let css: str = std.text.from_utf8_slice(css_utf8) catch { std.Malformed { .. } => return 0u64 }
     let sheet: CssStylesheet = parse_css(css)
     sheet.rules.len()
+}
+
+// --- Game / WebGL Performance & WebAuthn Origin Exports ---
+
+@export("bbc_is_game_url")
+pub fn bbc_is_game_url(url_utf8: [u8]) -> u8 {
+    let s: str = std.text.from_utf8_slice(url_utf8) catch { std.Malformed { .. } => return 0u8 }
+    if is_game_or_webgl_url(s) { 1u8 } else { 0u8 }
+}
+
+// Workload codes: 0 = Standard, 1 = HeavyApp, 2 = GameWebGl, 3 = PasskeyAuth.
+@export("bbc_classify_workload")
+pub fn bbc_classify_workload(url_utf8: [u8]) -> u8 {
+    let s: str = std.text.from_utf8_slice(url_utf8) catch { std.Malformed { .. } => return 0u8 }
+    match classify_tab_workload(s) {
+        TabWorkload.Standard => 0u8,
+        TabWorkload.HeavyApp => 1u8,
+        TabWorkload.GameWebGl => 2u8,
+        TabWorkload.PasskeyAuth => 3u8,
+    }
+}
+
+@export("bbc_requires_https_webauthn")
+pub fn bbc_requires_https_webauthn(host_utf8: [u8]) -> u8 {
+    let s: str = std.text.from_utf8_slice(host_utf8) catch { std.Malformed { .. } => return 0u8 }
+    if requires_https_webauthn_origin(s) { 1u8 } else { 0u8 }
+}
+
+@export("bbc_is_webauthn_origin_valid")
+pub fn bbc_is_webauthn_origin_valid(url_utf8: [u8]) -> u8 {
+    let s: str = std.text.from_utf8_slice(url_utf8) catch { std.Malformed { .. } => return 0u8 }
+    if is_webauthn_origin_valid(s) { 1u8 } else { 0u8 }
+}
+
+@export("bbc_pick_tabs_to_suspend_game_aware")
+pub fn bbc_pick_tabs_to_suspend_game_aware(
+    tabs: [GameTabSlot],
+    active_tab_id: u32,
+    max_live: u64,
+    game_mode_active: u8,
+    mut out_ids: [u32],
+) -> u32 {
+    pick_tabs_to_suspend_game_aware_into(
+        tabs,
+        active_tab_id,
+        max_live,
+        game_mode_active != 0u8,
+        mut out_ids,
+    )
+}
+
+// Writes 8 `u32` policy fields into `out_fields`:
+// [0]=target_fps, [1]=frame_budget_us, [2]=max_dpr_x100, [3]=max_live_tabs,
+// [4]=suspend_bg_tabs, [5]=pause_hidden_raf, [6]=cache_tier, [7]=webgl_power_high.
+// Returns 8 on success or 0 if `out_fields.len() < 8`.
+@export("bbc_compute_game_perf_policy")
+pub fn bbc_compute_game_perf_policy(
+    workload_code: u8,
+    mode_code: u8,
+    host_dpr_x100: u32,
+    live_tab_count: u32,
+    mut out_fields: [u32],
+) -> u32 {
+    if out_fields.len() < 8u64 {
+        return 0u32
+    }
+    let workload: TabWorkload = match workload_code {
+        1u8 => .HeavyApp,
+        2u8 => .GameWebGl,
+        3u8 => .PasskeyAuth,
+        _ => .Standard,
+    }
+    let mode: GamePerfMode = match mode_code {
+        1u8 => .Balanced,
+        2u8 => .Performance,
+        3u8 => .Ultra,
+        _ => .Auto,
+    }
+    let p: PerfPolicy = compute_game_perf_policy(workload, mode, host_dpr_x100, live_tab_count)
+    out_fields[0u64] = p.target_fps
+    out_fields[1u64] = p.frame_budget_us
+    out_fields[2u64] = p.max_dpr_x100
+    out_fields[3u64] = p.max_live_tabs
+    out_fields[4u64] = p.suspend_bg_tabs.to_u32()
+    out_fields[5u64] = p.pause_hidden_raf.to_u32()
+    out_fields[6u64] = p.cache_tier.to_u32()
+    out_fields[7u64] = p.webgl_power_high.to_u32()
+    8u32
+}
+
+// Packs `(cache_policy_code << 8) | asset_mime_code` into a single `u16`.
+@export("bbc_classify_asset_policy")
+pub fn bbc_classify_asset_policy(path_utf8: [u8], is_private: u8) -> u16 {
+    let path: str = std.text.from_utf8_slice(path_utf8) catch { std.Malformed { .. } => return 0u16 }
+    let mime_c: u16 = asset_mime_code(classify_asset_mime(path)).to_u16()
+    let cache_c: u16 = cache_policy_code(classify_asset_cache(path, is_private != 0u8)).to_u16()
+    (cache_c << 8u16) | mime_c
+}
+
+// --- Fail-Closed CE Browser Capability Dispatch Exports ---
+
+// `flags`: bit 0 = grant_present, bit 1 = revoked, bit 2 = has_eval_passkey.
+// Returns `0` on ALLOW, or negative error code `-1..-9` on DENY (fail-closed).
+@export("bbc_verify_browser_cap")
+pub fn bbc_verify_browser_cap(
+    op_utf8: [u8],
+    target_url_utf8: [u8],
+    rights_mask: u32,
+    issued_at_s: u64,
+    expires_at_s: u64,
+    now_s: u64,
+    flags: u8,
+) -> i32 {
+    if (flags & 1u8) == 0u8 {
+        return browser_cap_deny_code(.MissingGrant)
+    }
+    let op: str = std.text.from_utf8_slice(op_utf8) catch {
+        std.Malformed { .. } => return browser_cap_deny_code(.InvalidInput)
+    }
+    let target_url: str = std.text.from_utf8_slice(target_url_utf8) catch {
+        std.Malformed { .. } => return browser_cap_deny_code(.InvalidInput)
+    }
+    let .Some(required_right) = browser_right_from_op(op) else {
+        return browser_cap_deny_code(.UnknownOperation)
+    }
+    let grant: BrowserCapGrant = BrowserCapGrant {
+        grant_id: "ffi-grant"
+        subject: "ffi-agent"
+        issuer: "ce-root"
+        rights_mask: rights_mask
+        issued_at_s: issued_at_s
+        expires_at_s: expires_at_s
+        max_delegation_depth: 1u32
+        revoked: (flags & 2u8) != 0u8
+        has_eval_passkey: (flags & 4u8) != 0u8
+    }
+    let req: BrowserCapReq = BrowserCapReq {
+        op: op
+        required_right: required_right
+        target_url: target_url
+        now_s: now_s
+    }
+    let empty_revoked: [str; 0] = []
+    match verify_browser_cap(.Some(grant), req, empty_revoked) {
+        BrowserCapDecision.Allow => 0i32,
+        BrowserCapDecision.Deny(reason) => browser_cap_deny_code(reason),
+    }
+}
+
+@export("bbc_attenuate_rights_mask")
+pub fn bbc_attenuate_rights_mask(
+    parent_mask: u32,
+    child_mask: u32,
+    parent_exp_s: u64,
+    child_exp_s: u64,
+    parent_depth: u32,
+    now_s: u64,
+) -> i32 {
+    verify_attenuation_scalar(parent_mask, child_mask, parent_exp_s, child_exp_s, parent_depth, now_s)
+}
+
+@export("bbc_check_tab_policy")
+pub fn bbc_check_tab_policy(
+    op_utf8: [u8],
+    target_url_utf8: [u8],
+    tab_policy_mask: u32,
+) -> i32 {
+    let op: str = std.text.from_utf8_slice(op_utf8) catch {
+        std.Malformed { .. } => return browser_cap_deny_code(.InvalidInput)
+    }
+    let target_url: str = std.text.from_utf8_slice(target_url_utf8) catch {
+        std.Malformed { .. } => return browser_cap_deny_code(.InvalidInput)
+    }
+    match check_tab_cap_policy(op, target_url, tab_policy_mask) {
+        BrowserCapDecision.Allow => 0i32,
+        BrowserCapDecision.Deny(reason) => browser_cap_deny_code(reason),
+    }
 }

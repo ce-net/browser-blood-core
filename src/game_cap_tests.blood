@@ -1,0 +1,472 @@
+namespace browser_blood_core
+
+// Unit, `@budget(max_heap_allocs: 0)` zero-alloc, and adversarial security tests
+// for `game_perf.blood`, `cap_dispatch.blood`, and their C-ABI FFI exports.
+
+@budget(max_heap_allocs: 0)
+priv fn gc_zero_alloc_workload(url: str) -> TabWorkload {
+    classify_tab_workload(url)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gc_zero_alloc_game_suspend(
+    tabs: [GameTabSlot],
+    active: u32,
+    max_live: u64,
+    game_mode: bool,
+    mut out: [u32],
+) -> u32 {
+    pick_tabs_to_suspend_game_aware_into(tabs, active, max_live, game_mode, mut out)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gc_zero_alloc_policy(w: TabWorkload, m: GamePerfMode, dpr: u32, live: u32) -> PerfPolicy {
+    compute_game_perf_policy(w, m, dpr, live)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gc_zero_alloc_asset_cache(path: str, is_priv: bool) -> CachePolicy {
+    classify_asset_cache(path, is_priv)
+}
+
+@budget(max_heap_allocs: 0)
+priv fn gc_zero_alloc_webauthn_valid(url: str) -> bool {
+    is_webauthn_origin_valid(url)
+}
+
+// --- Game / WebGL Workload Classification & WebAuthn Origin Policy ---
+
+test "game_perf classifies games, passkey auth, and heavy apps with zero heap allocations" {
+    assert(gc_zero_alloc_workload("ce://emberwild") == .GameWebGl)
+    assert(gc_zero_alloc_workload("ce://emberwild/play?seed=7") == .GameWebGl)
+    assert(gc_zero_alloc_workload("ce://everbrick") == .GameWebGl)
+    assert(gc_zero_alloc_workload("ce://vitruvian-3d") == .GameWebGl)
+    assert(gc_zero_alloc_workload("ce://games") == .GameWebGl)
+    assert(gc_zero_alloc_workload("https://play.ce-net.com/emberwild/") == .GameWebGl)
+    assert(gc_zero_alloc_workload("http://127.0.0.1:7780/app/emberwild/") == .GameWebGl)
+    assert(gc_zero_alloc_workload("http://127.0.0.1:7780/ce/everbrick/") == .GameWebGl)
+    assert(gc_zero_alloc_workload("ce://site/voxel-seas/index.html") == .GameWebGl)
+    assert(is_game_or_webgl_url("ce://emberwild"))
+
+    assert(gc_zero_alloc_workload("ce://approve") == .PasskeyAuth)
+    assert(gc_zero_alloc_workload("https://apps.ce-net.com/approve/") == .PasskeyAuth)
+    assert(gc_zero_alloc_workload("ce://foreman") == .HeavyApp)
+    assert(gc_zero_alloc_workload("https://example.com/docs") == .Standard)
+    assert(!is_game_or_webgl_url("https://example.com/docs"))
+}
+
+test "game_perf WebAuthn origin policy blocks 127.0.0.1 and custom schemes and allows HTTPS DNS domains" {
+    assert(requires_https_webauthn_origin("approve"))
+    assert(requires_https_webauthn_origin("APPROVE.MESH.CE"))
+    assert(requires_https_webauthn_origin("passkey.ce"))
+    assert(requires_https_webauthn_origin("signin"))
+    assert(!requires_https_webauthn_origin("emberwild"))
+    assert(!requires_https_webauthn_origin("foreman"))
+
+    // Valid WebAuthn origins
+    assert(gc_zero_alloc_webauthn_valid("https://apps.ce-net.com/approve/"))
+    assert(gc_zero_alloc_webauthn_valid("https://ce-net.com/"))
+    assert(gc_zero_alloc_webauthn_valid("http://localhost:7780/app/approve/"))
+
+    // Invalid WebAuthn origins (trigger WebKit 'effective domain is not a valid domain')
+    assert(!gc_zero_alloc_webauthn_valid("http://127.0.0.1:7780/app/approve/"))
+    assert(!gc_zero_alloc_webauthn_valid("https://127.0.0.1/approve"))
+    assert(!gc_zero_alloc_webauthn_valid("http://100.122.10.18:8878/accounts"))
+    assert(!gc_zero_alloc_webauthn_valid("http://[::1]:7780/app/approve/"))
+    assert(!gc_zero_alloc_webauthn_valid("ce://approve"))
+    assert(!gc_zero_alloc_webauthn_valid("cell://approve"))
+    assert(!gc_zero_alloc_webauthn_valid("tauri://localhost/home.html"))
+    assert(!gc_zero_alloc_webauthn_valid("http://apps.ce-net.com/approve/"))
+    assert(!gc_zero_alloc_webauthn_valid("https://evil@apps.ce-net.com/"))
+}
+
+// --- Game-Aware Zero-Alloc Tab Sleep Scheduler ---
+
+test "game_perf protects pinned, game, and multiplayer tabs from LRU suspension with zero allocs" {
+    let tabs: [GameTabSlot; 6] = [
+        GameTabSlot { id: 1u32, flags: TAB_FLAG_LIVE | TAB_FLAG_PINNED, last_used_ms: 10u64 }
+        GameTabSlot { id: 2u32, flags: TAB_FLAG_LIVE | TAB_FLAG_GAME, last_used_ms: 20u64 }
+        GameTabSlot { id: 3u32, flags: TAB_FLAG_LIVE | TAB_FLAG_MULTIPLAYER, last_used_ms: 25u64 }
+        GameTabSlot { id: 4u32, flags: TAB_FLAG_LIVE, last_used_ms: 30u64 }
+        GameTabSlot { id: 5u32, flags: TAB_FLAG_LIVE, last_used_ms: 40u64 }
+        GameTabSlot { id: 6u32, flags: TAB_FLAG_LIVE, last_used_ms: 50u64 }
+    ]
+    let out: [u32; 6] = [0u32; 6]
+    // Active=6, max_live=4 => protected others = 3 (ids 1,2,3), reserved = 4 => room = 0 for unpinned non-game => evict [4, 5] only; NEVER evict 1, 2, 3!
+    let n1: u32 = gc_zero_alloc_game_suspend(tabs, 6u32, 4u64, false, mut out)
+    assert(n1 == 2u32)
+    assert(out[0u64] == 4u32 && out[1u64] == 5u32)
+
+    // Game mode active on tab 2 (Emberwild): immediately evict all non-protected background tabs (4, 5, 6), preserving pinned tab 1 & multiplayer tab 3!
+    let out2: [u32; 6] = [0u32; 6]
+    let n2: u32 = gc_zero_alloc_game_suspend(tabs, 2u32, 8u64, true, mut out2)
+    assert(n2 == 3u32)
+    assert(out2[0u64] == 4u32 && out2[1u64] == 5u32 && out2[2u64] == 6u32)
+}
+
+// --- Frame-Budget Policy & Asset Cache/MIME Classification ---
+
+test "game_perf computes DPR relief, frame budget, and immutable asset cache policies with zero allocs" {
+    let p_auto: PerfPolicy = gc_zero_alloc_policy(.GameWebGl, .Auto, 200u32, 5u32)
+    assert(p_auto.target_fps == 60u32)
+    assert(p_auto.frame_budget_us == 16667u32)
+    assert(p_auto.max_dpr_x100 == 125u32)
+    assert(p_auto.suspend_bg_tabs == 1u8)
+    assert(p_auto.pause_hidden_raf == 1u8)
+    assert(p_auto.webgl_power_high == 1u8)
+
+    let p_ultra: PerfPolicy = gc_zero_alloc_policy(.GameWebGl, .Ultra, 200u32, 2u32)
+    assert(p_ultra.target_fps == 120u32)
+    assert(p_ultra.frame_budget_us == 8333u32)
+    assert(p_ultra.max_dpr_x100 == 100u32)
+    assert(p_ultra.suspend_bg_tabs == 1u8)
+
+    let p_std: PerfPolicy = gc_zero_alloc_policy(.Standard, .Auto, 200u32, 4u32)
+    assert(p_std.max_dpr_x100 == 200u32)
+    assert(p_std.webgl_power_high == 0u8)
+
+    // MIME & Cache-Control policies
+    assert(classify_asset_mime("/dist/engine.wasm") == .Wasm)
+    assert(asset_mime_str(classify_asset_mime("/dist/engine.wasm")) == "application/wasm")
+    assert(gc_zero_alloc_asset_cache("/dist/engine.wasm", false) == .ImmutableLong)
+    assert(asset_cache_control_str(.ImmutableLong) == "public, max-age=31536000, immutable")
+
+    assert(classify_asset_mime("/dist/chunk-4JFBE5RD.js") == .JavaScript)
+    assert(gc_zero_alloc_asset_cache("/dist/chunk-4JFBE5RD.js", false) == .ImmutableLong)
+    assert(gc_zero_alloc_asset_cache("/src/main.js", false) == .ShortPublic)
+    assert(gc_zero_alloc_asset_cache("/models/ship.glb", false) == .ImmutableLong)
+    assert(gc_zero_alloc_asset_cache("/index.html", false) == .NoCacheRevalidate)
+    assert(gc_zero_alloc_asset_cache("/api/errors", false) == .NoStore)
+    assert(gc_zero_alloc_asset_cache("/dist/engine.wasm", true) == .NoStore)
+}
+
+// --- Fail-Closed Browser Capability Dispatcher ---
+
+priv fn make_test_grant(rights: u32, exp: u64, revoked: bool, eval_pk: bool) -> BrowserCapGrant {
+    BrowserCapGrant {
+        grant_id: "g-001"
+        subject: "agent/worker-1"
+        issuer: "ceo"
+        rights_mask: rights
+        issued_at_s: 1000u64
+        expires_at_s: exp
+        max_delegation_depth: 2u32
+        revoked: revoked
+        has_eval_passkey: eval_pk
+    }
+}
+
+test "cap_dispatch allows valid grants and blocks missing, expired, revoked, and insufficient grants" {
+    let empty_rev: [str; 0] = []
+    let g_read: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_READ_TABS | BROWSER_RIGHT_OPEN_TAB, 2000u64, false, false)
+
+    // Positive: ReadTabs on tabs.list
+    let ok_list: BrowserCapDecision = verify_browser_cap(
+        .Some(g_read.clone()),
+        BrowserCapReq { op: "tabs.list", required_right: .ReadTabs, target_url: "", now_s: 1500u64 },
+        empty_rev,
+    )
+    assert(ok_list == .Allow)
+
+    // Positive: OpenTab to pure ce://emberwild & public https://example.com
+    let ok_ce: BrowserCapDecision = verify_browser_cap(
+        .Some(g_read.clone()),
+        BrowserCapReq { op: "tabs.open", required_right: .OpenTab, target_url: "ce://emberwild", now_s: 1500u64 },
+        empty_rev,
+    )
+    assert(ok_ce == .Allow)
+
+    let ok_https: BrowserCapDecision = verify_browser_cap(
+        .Some(g_read.clone()),
+        BrowserCapReq { op: "tabs.open", required_right: .OpenTab, target_url: "https://play.ce-net.com/emberwild/", now_s: 1500u64 },
+        empty_rev,
+    )
+    assert(ok_https == .Allow)
+
+    // Negative: Missing grant -> fail closed
+    assert(
+        verify_browser_cap(
+            .None,
+            BrowserCapReq { op: "tabs.list", required_right: .ReadTabs, target_url: "", now_s: 1500u64 },
+            empty_rev,
+        ) == .Deny(.MissingGrant)
+    )
+
+    // Negative: Expired grant -> fail closed
+    assert(
+        verify_browser_cap(
+            .Some(g_read.clone()),
+            BrowserCapReq { op: "tabs.list", required_right: .ReadTabs, target_url: "", now_s: 2000u64 },
+            empty_rev,
+        ) == .Deny(.ExpiredGrant)
+    )
+
+    // Negative: Revoked grant (both flag and revocation list) -> fail closed
+    let g_rev: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_READ_TABS, 2000u64, true, false)
+    assert(
+        verify_browser_cap(
+            .Some(g_rev),
+            BrowserCapReq { op: "tabs.list", required_right: .ReadTabs, target_url: "", now_s: 1500u64 },
+            empty_rev,
+        ) == .Deny(.RevokedGrant)
+    )
+    let rev_list: [str; 1] = ["g-001"]
+    assert(
+        verify_browser_cap(
+            .Some(g_read.clone()),
+            BrowserCapReq { op: "tabs.list", required_right: .ReadTabs, target_url: "", now_s: 1500u64 },
+            rev_list,
+        ) == .Deny(.RevokedGrant)
+    )
+
+    // Negative: Insufficient right (CloseTab not granted) -> fail closed
+    assert(
+        verify_browser_cap(
+            .Some(g_read.clone()),
+            BrowserCapReq { op: "tabs.close", required_right: .CloseTab, target_url: "", now_s: 1500u64 },
+            empty_rev,
+        ) == .Deny(.InsufficientRight)
+    )
+
+    // Negative: Unknown op -> fail closed
+    assert(
+        verify_browser_cap(
+            .Some(g_read),
+            BrowserCapReq { op: "tabs.drop_all_db", required_right: .ReadTabs, target_url: "", now_s: 1500u64 },
+            empty_rev,
+        ) == .Deny(.UnknownOperation)
+    )
+}
+
+test "cap_dispatch adversarial security: blocks javascript:, file:, SSRF, traversal, and EvalJs without passkey" {
+    let empty_rev: [str; 0] = []
+    let g_admin: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_ADMIN | BROWSER_RIGHT_EVAL_JS, 2000u64, false, false)
+
+    // EvalJs MUST fail closed even with Admin + EvalJs bit unless has_eval_passkey == true
+    assert(
+        verify_browser_cap(
+            .Some(g_admin.clone()),
+            BrowserCapReq { op: "page.eval", required_right: .EvalJs, target_url: "", now_s: 1500u64 },
+            empty_rev,
+        ) == .Deny(.EvalJsPasskeyRequired)
+    )
+    let g_eval_pk: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_EVAL_JS, 2000u64, false, true)
+    assert(
+        verify_browser_cap(
+            .Some(g_eval_pk),
+            BrowserCapReq { op: "page.eval", required_right: .EvalJs, target_url: "", now_s: 1500u64 },
+            empty_rev,
+        ) == .Allow
+    )
+
+    // Unsafe URL schemes & SSRF targets MUST be blocked even for Admin
+    let unsafe_urls: [str; 12] = [
+        "javascript:alert(1)"
+        "file:///etc/passwd"
+        "data:text/html,<script>evil()</script>"
+        "vbscript:msgbox(1)"
+        "http://127.0.0.1:7780/app/foreman/"
+        "http://localhost:8080/admin"
+        "http://169.254.169.254/latest/meta-data/"
+        "http://10.0.0.1/secret"
+        "http://[::1]:7780/"
+        "http://2130706433/"
+        "ce://emberwild/../../etc/passwd"
+        "ce://web/127.0.0.1:7780/ce/foreman/"
+    ]
+    let i: u64 = 0u64
+    while i < unsafe_urls.len() {
+        let u: str = unsafe_urls[i].clone()
+        let d: BrowserCapDecision = verify_browser_cap(
+            .Some(g_admin.clone()),
+            BrowserCapReq { op: "tabs.open", required_right: .OpenTab, target_url: u, now_s: 1500u64 },
+            empty_rev,
+        )
+        assert(d == .Deny(.UnsafeTargetUrl))
+        i += 1u64
+    }
+}
+
+test "cap_dispatch enforces mathematical subset-only delegation attenuation and depth bounds" {
+    let empty_rev: [str; 0] = []
+    let parent: BrowserCapGrant = make_test_grant(
+        BROWSER_RIGHT_READ_TABS | BROWSER_RIGHT_OPEN_TAB | BROWSER_RIGHT_PERF_STATS,
+        2000u64,
+        false,
+        true,
+    )
+
+    // Valid narrowing: subset of rights, shorter expiry, depth decremented, eval passkey stripped
+    let res_ok: BrowserAttenuateResult = attenuate_browser_grant(
+        parent,
+        BrowserAttenuateReq {
+            child_grant_id: "g-002"
+            child_subject: "agent/sub-1"
+            requested_rights_mask: BROWSER_RIGHT_READ_TABS | BROWSER_RIGHT_PERF_STATS
+            requested_expires_at_s: 1800u64
+            now_s: 1500u64
+        },
+        empty_rev,
+    )
+    match res_ok {
+        BrowserAttenuateResult.Granted(child) => {
+            assert(child.rights_mask == (BROWSER_RIGHT_READ_TABS | BROWSER_RIGHT_PERF_STATS))
+            assert(child.expires_at_s == 1800u64)
+            assert(child.max_delegation_depth == 1u32)
+            assert(!child.has_eval_passkey)
+        },
+        BrowserAttenuateResult.Denied(_) => assert(false),
+    }
+
+    // Escalation attempt (requesting CloseTab not in parent) -> EscalationDenied
+    let res_esc: BrowserAttenuateResult = attenuate_browser_grant(
+        parent,
+        BrowserAttenuateReq {
+            child_grant_id: "g-003"
+            child_subject: "agent/sub-2"
+            requested_rights_mask: BROWSER_RIGHT_READ_TABS | BROWSER_RIGHT_CLOSE_TAB
+            requested_expires_at_s: 1800u64
+            now_s: 1500u64
+        },
+        empty_rev,
+    )
+    match res_esc {
+        BrowserAttenuateResult.Denied(r) => assert(r == .EscalationDenied),
+        BrowserAttenuateResult.Granted(_) => assert(false),
+    }
+
+    // Expiry extension attempt (> parent expiry) -> EscalationDenied
+    let res_exp: BrowserAttenuateResult = attenuate_browser_grant(
+        parent,
+        BrowserAttenuateReq {
+            child_grant_id: "g-004"
+            child_subject: "agent/sub-3"
+            requested_rights_mask: BROWSER_RIGHT_READ_TABS
+            requested_expires_at_s: 2500u64
+            now_s: 1500u64
+        },
+        empty_rev,
+    )
+    match res_exp {
+        BrowserAttenuateResult.Denied(r) => assert(r == .EscalationDenied),
+        BrowserAttenuateResult.Granted(_) => assert(false),
+    }
+}
+
+test "ffi exports for game_perf and cap_dispatch match Pure Blood core and fail closed" {
+    let ew_bytes: Vec<u8> = std.bytes.of_str("ce://emberwild")
+    let app_bytes: Vec<u8> = std.bytes.of_str("approve")
+    let valid_wa: Vec<u8> = std.bytes.of_str("https://apps.ce-net.com/approve/")
+    let bad_wa: Vec<u8> = std.bytes.of_str("http://127.0.0.1:7780/app/approve/")
+
+    assert(bbc_is_game_url(ew_bytes.view_of()) == 1u8)
+    assert(bbc_classify_workload(ew_bytes.view_of()) == 2u8)
+    assert(bbc_requires_https_webauthn(app_bytes.view_of()) == 1u8)
+    assert(bbc_is_webauthn_origin_valid(valid_wa.view_of()) == 1u8)
+    assert(bbc_is_webauthn_origin_valid(bad_wa.view_of()) == 0u8)
+
+    let policy_out: [u32; 8] = [0u32; 8]
+    assert(bbc_compute_game_perf_policy(2u8, 3u8, 200u32, 4u32, mut policy_out) == 8u32)
+    assert(policy_out[0u64] == 120u32 && policy_out[2u64] == 100u32 && policy_out[4u64] == 1u32)
+
+    let wasm_path: Vec<u8> = std.bytes.of_str("/dist/engine.wasm")
+    let packed: u16 = bbc_classify_asset_policy(wasm_path.view_of(), 0u8)
+    assert((packed & 255u16) == 3u16)
+    assert((packed >> 8u16) == 3u16)
+
+    // Capability FFI positive & fail-closed negative checks
+    let op_open: Vec<u8> = std.bytes.of_str("tabs.open")
+    let op_eval: Vec<u8> = std.bytes.of_str("page.eval")
+    let url_ok: Vec<u8> = std.bytes.of_str("ce://emberwild")
+    let url_js: Vec<u8> = std.bytes.of_str("javascript:alert(1)")
+    let empty_u8: [u8; 0] = []
+
+    // Allowed
+    assert(bbc_verify_browser_cap(op_open.view_of(), url_ok.view_of(), BROWSER_RIGHT_OPEN_TAB, 1000u64, 2000u64, 1500u64, 1u8) == 0i32)
+    // Missing grant (flags bit 0 == 0) -> -1
+    assert(bbc_verify_browser_cap(op_open.view_of(), url_ok.view_of(), BROWSER_RIGHT_ADMIN, 1000u64, 2000u64, 1500u64, 0u8) == -1i32)
+    // Revoked (flags bit 1 == 1) -> -2
+    assert(bbc_verify_browser_cap(op_open.view_of(), url_ok.view_of(), BROWSER_RIGHT_OPEN_TAB, 1000u64, 2000u64, 1500u64, 3u8) == -2i32)
+    // Unsafe javascript: target -> -6
+    assert(bbc_verify_browser_cap(op_open.view_of(), url_js.view_of(), BROWSER_RIGHT_ADMIN, 1000u64, 2000u64, 1500u64, 1u8) == -6i32)
+    // EvalJs without passkey -> -9
+    assert(bbc_verify_browser_cap(op_eval.view_of(), empty_u8, BROWSER_RIGHT_EVAL_JS, 1000u64, 2000u64, 1500u64, 1u8) == -9i32)
+    // EvalJs with passkey -> 0
+    assert(bbc_verify_browser_cap(op_eval.view_of(), empty_u8, BROWSER_RIGHT_EVAL_JS, 1000u64, 2000u64, 1500u64, 5u8) == 0i32)
+
+    // Scalar attenuation FFI
+    assert(bbc_attenuate_rights_mask(7u32, 3u32, 2000u64, 1800u64, 2u32, 1500u64) == 0i32)
+    assert(bbc_attenuate_rights_mask(3u32, 7u32, 2000u64, 1800u64, 2u32, 1500u64) == -5i32)
+    // Attenuation MUST refuse delegating EVAL_JS (64) even when parent has EVAL_JS bit!
+    assert(bbc_attenuate_rights_mask(BROWSER_RIGHT_ADMIN | BROWSER_RIGHT_EVAL_JS, BROWSER_RIGHT_EVAL_JS, 2000u64, 1800u64, 2u32, 1500u64) == -5i32)
+
+    // Per-tab capability policy FFI (`bbc_check_tab_policy`)
+    let op_snap: Vec<u8> = std.bytes.of_str("tab.snapshot")
+    let op_click: Vec<u8> = std.bytes.of_str("tab.click")
+    let op_shot: Vec<u8> = std.bytes.of_str("tab.screenshot")
+    let op_nav: Vec<u8> = std.bytes.of_str("tabs.navigate")
+    let url_ext: Vec<u8> = std.bytes.of_str("https://example.com/")
+    assert(bbc_check_tab_policy(op_snap.view_of(), empty_u8, TAB_CAP_DEFAULT) == 0i32)
+    assert(bbc_check_tab_policy(op_snap.view_of(), empty_u8, TAB_CAP_DEFAULT & (~TAB_CAP_DOM_READ)) == -10i32)
+    assert(bbc_check_tab_policy(op_click.view_of(), empty_u8, TAB_CAP_DEFAULT) == 0i32)
+    assert(bbc_check_tab_policy(op_click.view_of(), empty_u8, TAB_CAP_DEFAULT & (~TAB_CAP_DOM_ACT)) == -10i32)
+    assert(bbc_check_tab_policy(op_shot.view_of(), empty_u8, TAB_CAP_DEFAULT & (~TAB_CAP_SCREENSHOT)) == -10i32)
+    assert(bbc_check_tab_policy(op_nav.view_of(), url_ok.view_of(), TAB_CAP_DEFAULT & (~TAB_CAP_LOCAL_MESH)) == -10i32)
+    assert(bbc_check_tab_policy(op_nav.view_of(), url_ext.view_of(), TAB_CAP_DEFAULT & (~TAB_CAP_NETWORK_EGRESS)) == -10i32)
+    assert(bbc_check_tab_policy(op_nav.view_of(), url_ok.view_of(), TAB_CAP_DEFAULT) == 0i32)
+}
+
+test "cap_dispatch v2 enforces all fine-grained agentic rights, bookmarks URL guard, and per-tab policies" {
+    let empty_rev: [str; 0] = []
+
+    // DomRead (1024) allows tab.snapshot/text/links/console/find/wait_for, denies tab.click
+    let g_dom_read: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_DOM_READ, 2000u64, false, false)
+    assert(verify_browser_cap(.Some(g_dom_read.clone()), BrowserCapReq { op: "tab.snapshot", required_right: .DomRead, target_url: "", now_s: 1500u64 }, empty_rev) == .Allow)
+    assert(verify_browser_cap(.Some(g_dom_read.clone()), BrowserCapReq { op: "tab.console", required_right: .DomRead, target_url: "", now_s: 1500u64 }, empty_rev) == .Allow)
+    assert(verify_browser_cap(.Some(g_dom_read), BrowserCapReq { op: "tab.click", required_right: .DomAct, target_url: "", now_s: 1500u64 }, empty_rev) == .Deny(.InsufficientRight))
+
+    // DomAct (2048) allows tab.click/fill/type/select/press/scroll/hover, denies tabs.close
+    let g_dom_act: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_DOM_ACT, 2000u64, false, false)
+    assert(verify_browser_cap(.Some(g_dom_act.clone()), BrowserCapReq { op: "tab.fill", required_right: .DomAct, target_url: "", now_s: 1500u64 }, empty_rev) == .Allow)
+    assert(verify_browser_cap(.Some(g_dom_act), BrowserCapReq { op: "tabs.close", required_right: .CloseTab, target_url: "", now_s: 1500u64 }, empty_rev) == .Deny(.InsufficientRight))
+
+    // TabManage (4096), CapsManage (8192), ChromeControl (16384)
+    let g_tm: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_TAB_MANAGE, 2000u64, false, false)
+    assert(verify_browser_cap(.Some(g_tm), BrowserCapReq { op: "tabs.zoom", required_right: .TabManage, target_url: "", now_s: 1500u64 }, empty_rev) == .Allow)
+
+    let g_cm: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_CAPS_MANAGE, 2000u64, false, false)
+    assert(verify_browser_cap(.Some(g_cm), BrowserCapReq { op: "caps.mint", required_right: .CapsManage, target_url: "", now_s: 1500u64 }, empty_rev) == .Allow)
+
+    let g_cc: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_CHROME_CONTROL, 2000u64, false, false)
+    assert(verify_browser_cap(.Some(g_cc.clone()), BrowserCapReq { op: "theme.set", required_right: .ChromeControl, target_url: "", now_s: 1500u64 }, empty_rev) == .Allow)
+    assert(verify_browser_cap(.Some(g_cc.clone()), BrowserCapReq { op: "bookmarks.add", required_right: .ChromeControl, target_url: "ce://capabilities", now_s: 1500u64 }, empty_rev) == .Allow)
+    assert(verify_browser_cap(.Some(g_cc), BrowserCapReq { op: "bookmarks.add", required_right: .ChromeControl, target_url: "javascript:alert(1)", now_s: 1500u64 }, empty_rev) == .Deny(.UnsafeTargetUrl))
+
+    // tab.eval fails closed without passkey even for Admin
+    let g_admin: BrowserCapGrant = make_test_grant(BROWSER_RIGHT_ADMIN | BROWSER_RIGHT_EVAL_JS, 2000u64, false, false)
+    assert(verify_browser_cap(.Some(g_admin.clone()), BrowserCapReq { op: "tab.eval", required_right: .EvalJs, target_url: "", now_s: 1500u64 }, empty_rev) == .Deny(.EvalJsPasskeyRequired))
+
+    // Attenuation NEVER delegates EVAL_JS
+    match attenuate_browser_grant(
+        g_admin,
+        BrowserAttenuateReq {
+            child_grant_id: "g-eval-attempt"
+            child_subject: "agent/evil"
+            requested_rights_mask: BROWSER_RIGHT_EVAL_JS
+            requested_expires_at_s: 1800u64
+            now_s: 1500u64
+        },
+        empty_rev,
+    ) {
+        BrowserAttenuateResult.Denied(r) => assert(r == .EscalationDenied),
+        BrowserAttenuateResult.Granted(_) => assert(false),
+    }
+
+    // Per-tab policy fail-closed checks
+    assert(check_tab_cap_policy("tab.snapshot", "", TAB_CAP_DEFAULT) == .Allow)
+    assert(check_tab_cap_policy("tab.snapshot", "", TAB_CAP_DOM_ACT) == .Deny(.TabPolicyDenied))
+    assert(check_tab_cap_policy("tab.click", "", TAB_CAP_DOM_READ) == .Deny(.TabPolicyDenied))
+    assert(check_tab_cap_policy("tab.screenshot", "", TAB_CAP_DOM_READ) == .Deny(.TabPolicyDenied))
+    assert(check_tab_cap_policy("tabs.navigate", "ce://foreman", TAB_CAP_NETWORK_EGRESS) == .Deny(.TabPolicyDenied))
+    assert(check_tab_cap_policy("tabs.navigate", "https://github.com/", TAB_CAP_LOCAL_MESH) == .Deny(.TabPolicyDenied))
+}

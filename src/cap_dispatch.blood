@@ -1,0 +1,571 @@
+namespace browser_blood_core
+
+// Fail-closed CE Browser Capability Dispatcher (`cell:browser.ctl@2.0.0`).
+//
+// Enforces default-deny capability checks, mathematical subset-only delegation
+// attenuation, instant revocation, per-tab capability policies, explicit passkey
+// requirement for `EvalJs` (even under `Admin`, never delegatable via attenuation),
+// and strict target URL validation blocking `javascript:`, `data:`, `file:`,
+// control-char injection, path traversal, and SSRF targets.
+
+pub const BROWSER_RIGHT_READ_TABS: u32 = 1u32
+pub const BROWSER_RIGHT_OPEN_TAB: u32 = 2u32
+pub const BROWSER_RIGHT_NAVIGATE: u32 = 4u32
+pub const BROWSER_RIGHT_FOCUS_TAB: u32 = 8u32
+pub const BROWSER_RIGHT_CLOSE_TAB: u32 = 16u32
+pub const BROWSER_RIGHT_CONTROL_GAME_MODE: u32 = 32u32
+pub const BROWSER_RIGHT_EVAL_JS: u32 = 64u32
+pub const BROWSER_RIGHT_SCREENSHOT: u32 = 128u32
+pub const BROWSER_RIGHT_PERF_STATS: u32 = 256u32
+pub const BROWSER_RIGHT_ADMIN: u32 = 512u32
+pub const BROWSER_RIGHT_DOM_READ: u32 = 1024u32
+pub const BROWSER_RIGHT_DOM_ACT: u32 = 2048u32
+pub const BROWSER_RIGHT_TAB_MANAGE: u32 = 4096u32
+pub const BROWSER_RIGHT_CAPS_MANAGE: u32 = 8192u32
+pub const BROWSER_RIGHT_CHROME_CONTROL: u32 = 16384u32
+
+// Per-tab capability policy flags enforced fail-closed before tab-targeted operations.
+pub const TAB_CAP_DOM_READ: u32 = 1u32
+pub const TAB_CAP_DOM_ACT: u32 = 2u32
+pub const TAB_CAP_SCREENSHOT: u32 = 4u32
+pub const TAB_CAP_DOWNLOADS: u32 = 8u32
+pub const TAB_CAP_CLIPBOARD: u32 = 16u32
+pub const TAB_CAP_LOCAL_MESH: u32 = 32u32
+pub const TAB_CAP_NETWORK_EGRESS: u32 = 64u32
+pub const TAB_CAP_DEFAULT: u32 = 111u32
+
+@derive(Copy, Eq)
+pub enum BrowserRight {
+    ReadTabs
+    OpenTab
+    Navigate
+    FocusTab
+    CloseTab
+    ControlGameMode
+    EvalJs
+    Screenshot
+    PerfStats
+    Admin
+    DomRead
+    DomAct
+    TabManage
+    CapsManage
+    ChromeControl
+}
+
+@derive(Copy, Eq)
+pub enum BrowserCapDenyReason {
+    MissingGrant
+    RevokedGrant
+    ExpiredGrant
+    InsufficientRight
+    EscalationDenied
+    UnsafeTargetUrl
+    UnknownOperation
+    InvalidInput
+    EvalJsPasskeyRequired
+    TabPolicyDenied
+}
+
+@derive(Copy, Eq)
+pub enum BrowserCapDecision {
+    Allow
+    Deny(BrowserCapDenyReason)
+}
+
+pub struct BrowserCapGrant {
+    pub grant_id: str
+    pub subject: str
+    pub issuer: str
+    pub rights_mask: u32
+    pub issued_at_s: u64
+    pub expires_at_s: u64
+    pub max_delegation_depth: u32
+    pub revoked: bool
+    pub has_eval_passkey: bool
+}
+
+pub struct BrowserCapReq {
+    pub op: str
+    pub required_right: BrowserRight
+    pub target_url: str
+    pub now_s: u64
+}
+
+pub struct BrowserAttenuateReq {
+    pub child_grant_id: str
+    pub child_subject: str
+    pub requested_rights_mask: u32
+    pub requested_expires_at_s: u64
+    pub now_s: u64
+}
+
+pub enum BrowserAttenuateResult {
+    Granted(BrowserCapGrant)
+    Denied(BrowserCapDenyReason)
+}
+
+pub fn browser_right_bit(r: BrowserRight) -> u32 {
+    match r {
+        BrowserRight.ReadTabs => BROWSER_RIGHT_READ_TABS,
+        BrowserRight.OpenTab => BROWSER_RIGHT_OPEN_TAB,
+        BrowserRight.Navigate => BROWSER_RIGHT_NAVIGATE,
+        BrowserRight.FocusTab => BROWSER_RIGHT_FOCUS_TAB,
+        BrowserRight.CloseTab => BROWSER_RIGHT_CLOSE_TAB,
+        BrowserRight.ControlGameMode => BROWSER_RIGHT_CONTROL_GAME_MODE,
+        BrowserRight.EvalJs => BROWSER_RIGHT_EVAL_JS,
+        BrowserRight.Screenshot => BROWSER_RIGHT_SCREENSHOT,
+        BrowserRight.PerfStats => BROWSER_RIGHT_PERF_STATS,
+        BrowserRight.Admin => BROWSER_RIGHT_ADMIN,
+        BrowserRight.DomRead => BROWSER_RIGHT_DOM_READ,
+        BrowserRight.DomAct => BROWSER_RIGHT_DOM_ACT,
+        BrowserRight.TabManage => BROWSER_RIGHT_TAB_MANAGE,
+        BrowserRight.CapsManage => BROWSER_RIGHT_CAPS_MANAGE,
+        BrowserRight.ChromeControl => BROWSER_RIGHT_CHROME_CONTROL,
+    }
+}
+
+/// Map a canonical `browser.ctl@2.0.0` operation name to its required `BrowserRight`.
+/// Unknown operations fail closed (`.None`).
+pub fn browser_right_from_op(op: str) -> Option<BrowserRight> {
+    // Self-discovery & read-only enumeration (`READ_TABS` = 1)
+    if op == "tabs.list"
+        || op == "bookmarks.list"
+        || op == "history.list"
+        || op == "cells.list"
+        || op == "browser.describe"
+        || op == "browser.ops"
+        || op == "browser.state"
+        || op == "window.state"
+        || op == "identities.summary"
+        || op == "caps.list"
+        || op == "caps.audit"
+        || op == "tabs.caps.get"
+    {
+        return .Some(.ReadTabs)
+    }
+    // Core tab navigation & lifecycle (bits 2..32)
+    if op == "tabs.open" {
+        return .Some(.OpenTab)
+    }
+    if op == "tabs.navigate" {
+        return .Some(.Navigate)
+    }
+    if op == "tabs.focus" {
+        return .Some(.FocusTab)
+    }
+    if op == "tabs.close" {
+        return .Some(.CloseTab)
+    }
+    if op == "game.set_mode" {
+        return .Some(.ControlGameMode)
+    }
+    // Passkey-gated arbitrary JS eval (`EVAL_JS` = 64)
+    if op == "tab.eval" || op == "page.eval" || op == "eval.js" {
+        return .Some(.EvalJs)
+    }
+    // Screenshots (`SCREENSHOT` = 128)
+    if op == "tab.screenshot" || op == "page.snapshot" || op == "page.screenshot" {
+        return .Some(.Screenshot)
+    }
+    // Telemetry (`PERF_STATS` = 256)
+    if op == "perf.stats" {
+        return .Some(.PerfStats)
+    }
+    // Legacy admin (`ADMIN` = 512)
+    if op == "admin.revoke" {
+        return .Some(.Admin)
+    }
+    // Agentic per-tab DOM read (`DOM_READ` = 1024)
+    if op == "tab.snapshot"
+        || op == "tab.text"
+        || op == "tab.html"
+        || op == "tab.links"
+        || op == "tab.console"
+        || op == "tab.find"
+        || op == "tab.wait_for"
+    {
+        return .Some(.DomRead)
+    }
+    // Agentic per-tab DOM interaction (`DOM_ACT` = 2048)
+    if op == "tab.click"
+        || op == "tab.fill"
+        || op == "tab.type"
+        || op == "tab.select"
+        || op == "tab.press"
+        || op == "tab.scroll"
+        || op == "tab.hover"
+    {
+        return .Some(.DomAct)
+    }
+    // Tab management (`TAB_MANAGE` = 4096)
+    if op == "tabs.reload"
+        || op == "tabs.back"
+        || op == "tabs.forward"
+        || op == "tabs.pin"
+        || op == "tabs.mute"
+        || op == "tabs.zoom"
+        || op == "tabs.duplicate"
+        || op == "tabs.move"
+    {
+        return .Some(.TabManage)
+    }
+    // Capability & per-tab policy management (`CAPS_MANAGE` = 8192)
+    if op == "caps.mint"
+        || op == "caps.attenuate"
+        || op == "caps.revoke"
+        || op == "tabs.caps.set"
+    {
+        return .Some(.CapsManage)
+    }
+    // Chrome, window, bookmarks & theme control (`CHROME_CONTROL` = 16384)
+    if op == "window.focus"
+        || op == "window.resize"
+        || op == "theme.set"
+        || op == "bookmarks.add"
+        || op == "bookmarks.remove"
+    {
+        return .Some(.ChromeControl)
+    }
+    .None
+}
+
+pub fn browser_cap_deny_code(reason: BrowserCapDenyReason) -> i32 {
+    match reason {
+        BrowserCapDenyReason.MissingGrant => -1i32,
+        BrowserCapDenyReason.RevokedGrant => -2i32,
+        BrowserCapDenyReason.ExpiredGrant => -3i32,
+        BrowserCapDenyReason.InsufficientRight => -4i32,
+        BrowserCapDenyReason.EscalationDenied => -5i32,
+        BrowserCapDenyReason.UnsafeTargetUrl => -6i32,
+        BrowserCapDenyReason.UnknownOperation => -7i32,
+        BrowserCapDenyReason.InvalidInput => -8i32,
+        BrowserCapDenyReason.EvalJsPasskeyRequired => -9i32,
+        BrowserCapDenyReason.TabPolicyDenied => -10i32,
+    }
+}
+
+priv fn cap_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn cap_starts_with_ci(s: str, lower_prefix: str) -> bool {
+    let plen: u64 = lower_prefix.len()
+    if s.len() < plen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if cap_lower(s.byte(i)) != lower_prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn cap_contains_dotdot(s: str, start: u64) -> bool {
+    let n: u64 = s.len()
+    let i: u64 = start
+    while i + 1u64 < n {
+        if s.byte(i) == 46u8 && s.byte(i + 1u64) == 46u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cap_has_bad_control_or_ws(s: str) -> bool {
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b <= 32u8 || b == 127u8 || b == 92u8 {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn cap_is_valid_ce_target(trimmed: str) -> bool {
+    if !cap_starts_with_ci(trimmed, "ce://") {
+        return false
+    }
+    let n: u64 = trimmed.len()
+    if n <= 5u64 || n > 2048u64 {
+        return false
+    }
+    // Disallow loopback proxy leaks wrapped inside `ce://web/127.0.0.1` or `ce://web/localhost`
+    if cap_starts_with_ci(trimmed, "ce://web/") {
+        let rest_start: u64 = 9u64
+        if n <= rest_start {
+            return false
+        }
+        let sub: str = "${trimmed[rest_start..n]}"
+        if cap_starts_with_ci(sub, "http://") || cap_starts_with_ci(sub, "https://") {
+            return is_safe_url(sub)
+        }
+        if cap_starts_with_ci(sub, "http/") {
+            let candidate: str = "http://${sub[5u64..sub.len()]}"
+            return is_safe_url(candidate)
+        }
+        if cap_starts_with_ci(sub, "https/") {
+            let candidate: str = "https://${sub[6u64..sub.len()]}"
+            return is_safe_url(candidate)
+        }
+        let candidate: str = "https://$sub"
+        return is_safe_url(candidate)
+    }
+
+    // Parse host of `ce://<host>[/path][?q][#f]`
+    let host_end: u64 = 5u64
+    while host_end < n {
+        let ch: u8 = trimmed.byte(host_end)
+        if ch == 47u8 || ch == 63u8 || ch == 35u8 {
+            break
+        }
+        host_end += 1u64
+    }
+    let host_len: u64 = host_end - 5u64
+    if host_len == 0u64 || host_len > 80u64 {
+        return false
+    }
+    let i: u64 = 5u64
+    while i < host_end {
+        let c: u8 = cap_lower(trimmed.byte(i))
+        let ok: bool = (c >= 97u8 && c <= 122u8)
+            || (c >= 48u8 && c <= 57u8)
+            || c == 46u8
+            || c == 45u8
+            || c == 95u8
+        if !ok {
+            return false
+        }
+        i += 1u64
+    }
+    if cap_contains_dotdot(trimmed, 5u64) {
+        return false
+    }
+    true
+}
+
+/// Fail-closed target URL gate for capability-invoked `tabs.open`, `tabs.navigate`, and `bookmarks.add`.
+pub fn is_browser_cap_target_allowed(url: str) -> bool {
+    let trimmed: str = url.trim()
+    if trimmed.is_empty() || cap_has_bad_control_or_ws(trimmed) {
+        return false
+    }
+    if cap_starts_with_ci(trimmed, "javascript:")
+        || cap_starts_with_ci(trimmed, "vbscript:")
+        || cap_starts_with_ci(trimmed, "data:")
+        || cap_starts_with_ci(trimmed, "file:")
+        || cap_starts_with_ci(trimmed, "blob:")
+        || cap_starts_with_ci(trimmed, "about:")
+        || cap_starts_with_ci(trimmed, "chrome:")
+        || cap_starts_with_ci(trimmed, "chrome-extension:")
+    {
+        return false
+    }
+    if cap_starts_with_ci(trimmed, "ce://") {
+        return cap_is_valid_ce_target(trimmed)
+    }
+    if cap_starts_with_ci(trimmed, "http://") || cap_starts_with_ci(trimmed, "https://") {
+        return is_safe_url(trimmed)
+    }
+    false
+}
+
+priv fn cap_is_id_revoked(grant_id: str, revoked_ids: [str]) -> bool {
+    let i: u64 = 0u64
+    while i < revoked_ids.len() {
+        if revoked_ids[i] == grant_id {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Fail-closed per-tab capability policy check enforced before executing any tab-targeted operation.
+pub fn check_tab_cap_policy(op: str, target_url: str, tab_policy_mask: u32) -> BrowserCapDecision {
+    let .Some(right) = browser_right_from_op(op) else {
+        return .Deny(.UnknownOperation)
+    }
+    if right == .DomRead {
+        if (tab_policy_mask & TAB_CAP_DOM_READ) == 0u32 {
+            return .Deny(.TabPolicyDenied)
+        }
+        return .Allow
+    }
+    if right == .DomAct {
+        if (tab_policy_mask & TAB_CAP_DOM_ACT) == 0u32 {
+            return .Deny(.TabPolicyDenied)
+        }
+        return .Allow
+    }
+    if right == .Screenshot {
+        if (tab_policy_mask & TAB_CAP_SCREENSHOT) == 0u32 {
+            return .Deny(.TabPolicyDenied)
+        }
+        return .Allow
+    }
+    if right == .Navigate {
+        let trimmed: str = target_url.trim()
+        if cap_starts_with_ci(trimmed, "ce://") && !cap_starts_with_ci(trimmed, "ce://web/") {
+            if (tab_policy_mask & TAB_CAP_LOCAL_MESH) == 0u32 {
+                return .Deny(.TabPolicyDenied)
+            }
+        } else if cap_starts_with_ci(trimmed, "http://")
+            || cap_starts_with_ci(trimmed, "https://")
+            || cap_starts_with_ci(trimmed, "ce://web/")
+        {
+            if (tab_policy_mask & TAB_CAP_NETWORK_EGRESS) == 0u32 {
+                return .Deny(.TabPolicyDenied)
+            }
+        }
+        return .Allow
+    }
+    .Allow
+}
+
+/// Fail-closed capability verifier for every `browser.ctl@2.0.0` operation.
+pub fn verify_browser_cap(
+    grant: Option<BrowserCapGrant>,
+    req: BrowserCapReq,
+    revoked_ids: [str],
+) -> BrowserCapDecision {
+    let .Some(g) = grant else {
+        return .Deny(.MissingGrant)
+    }
+    if g.grant_id.trim().is_empty() || g.subject.trim().is_empty() || g.issuer.trim().is_empty() {
+        return .Deny(.MissingGrant)
+    }
+    if g.revoked || cap_is_id_revoked(g.grant_id, revoked_ids) {
+        return .Deny(.RevokedGrant)
+    }
+    if g.expires_at_s == 0u64 || req.now_s >= g.expires_at_s || req.now_s < g.issued_at_s {
+        return .Deny(.ExpiredGrant)
+    }
+    if !req.op.is_empty() {
+        let .Some(expected) = browser_right_from_op(req.op) else {
+            return .Deny(.UnknownOperation)
+        }
+        if expected != req.required_right {
+            return .Deny(.InsufficientRight)
+        }
+    }
+    let req_bit: u32 = browser_right_bit(req.required_right)
+    if req.required_right == .EvalJs {
+        if (g.rights_mask & BROWSER_RIGHT_EVAL_JS) == 0u32 {
+            return .Deny(.InsufficientRight)
+        }
+        if !g.has_eval_passkey {
+            return .Deny(.EvalJsPasskeyRequired)
+        }
+    } else {
+        let allowed_mask: bool = (g.rights_mask & req_bit) != 0u32
+            || (g.rights_mask & BROWSER_RIGHT_ADMIN) != 0u32
+        if !allowed_mask {
+            return .Deny(.InsufficientRight)
+        }
+    }
+
+    let needs_url: bool = req.required_right == .OpenTab
+        || req.required_right == .Navigate
+        || req.op == "bookmarks.add"
+    if needs_url || !req.target_url.is_empty() {
+        if !is_browser_cap_target_allowed(req.target_url) {
+            return .Deny(.UnsafeTargetUrl)
+        }
+    }
+    .Allow
+}
+
+/// Mathematical delegation attenuation: a child grant can ONLY narrow rights (`child ⊆ parent`),
+/// shorten expiry (`child_exp <= parent_exp`), and decrement `max_delegation_depth`.
+/// `BROWSER_RIGHT_EVAL_JS` and `has_eval_passkey` are NEVER delegatable through attenuation!
+pub fn attenuate_browser_grant(
+    parent: BrowserCapGrant,
+    req: BrowserAttenuateReq,
+    revoked_ids: [str],
+) -> BrowserAttenuateResult {
+    if parent.grant_id.trim().is_empty() || parent.subject.trim().is_empty() || parent.issuer.trim().is_empty() {
+        return .Denied(.MissingGrant)
+    }
+    if parent.revoked || cap_is_id_revoked(parent.grant_id, revoked_ids) {
+        return .Denied(.RevokedGrant)
+    }
+    if parent.expires_at_s == 0u64 || req.now_s >= parent.expires_at_s || req.now_s < parent.issued_at_s {
+        return .Denied(.ExpiredGrant)
+    }
+    if req.child_grant_id.trim().is_empty() || req.child_subject.trim().is_empty() {
+        return .Denied(.InvalidInput)
+    }
+    if parent.max_delegation_depth == 0u32 {
+        return .Denied(.EscalationDenied)
+    }
+    if req.requested_rights_mask == 0u32 {
+        return .Denied(.InvalidInput)
+    }
+    // EvalJs can NEVER be minted or delegated via attenuation without hardware passkey
+    if (req.requested_rights_mask & BROWSER_RIGHT_EVAL_JS) != 0u32 {
+        return .Denied(.EscalationDenied)
+    }
+    // Strict subset check: child cannot request any bit not held by parent
+    let extra_bits: u32 = req.requested_rights_mask & (~parent.rights_mask)
+    if extra_bits != 0u32 {
+        return .Denied(.EscalationDenied)
+    }
+    if req.requested_expires_at_s <= req.now_s {
+        return .Denied(.ExpiredGrant)
+    }
+    if req.requested_expires_at_s > parent.expires_at_s {
+        return .Denied(.EscalationDenied)
+    }
+    .Granted(BrowserCapGrant {
+        grant_id: req.child_grant_id.clone()
+        subject: req.child_subject.clone()
+        issuer: parent.subject.clone()
+        rights_mask: req.requested_rights_mask
+        issued_at_s: req.now_s
+        expires_at_s: req.requested_expires_at_s
+        max_delegation_depth: parent.max_delegation_depth - 1u32
+        revoked: false
+        has_eval_passkey: false
+    })
+}
+
+/// Fast scalar attenuation gate suitable for direct C-ABI FFI calls.
+/// Returns `0` if attenuation is valid, or negative `browser_cap_deny_code` otherwise.
+pub fn verify_attenuation_scalar(
+    parent_mask: u32,
+    child_mask: u32,
+    parent_exp_s: u64,
+    child_exp_s: u64,
+    parent_depth: u32,
+    now_s: u64,
+) -> i32 {
+    if parent_exp_s == 0u64 || now_s >= parent_exp_s {
+        return browser_cap_deny_code(.ExpiredGrant)
+    }
+    if parent_depth == 0u32 {
+        return browser_cap_deny_code(.EscalationDenied)
+    }
+    if child_mask == 0u32 {
+        return browser_cap_deny_code(.InvalidInput)
+    }
+    if (child_mask & BROWSER_RIGHT_EVAL_JS) != 0u32 {
+        return browser_cap_deny_code(.EscalationDenied)
+    }
+    if (child_mask & (~parent_mask)) != 0u32 {
+        return browser_cap_deny_code(.EscalationDenied)
+    }
+    if child_exp_s <= now_s {
+        return browser_cap_deny_code(.ExpiredGrant)
+    }
+    if child_exp_s > parent_exp_s {
+        return browser_cap_deny_code(.EscalationDenied)
+    }
+    0i32
+}

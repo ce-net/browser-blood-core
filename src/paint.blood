@@ -1,0 +1,315 @@
+namespace browser_blood_core
+
+// Tiled 256x256 Display-List Paint Pipeline for Pure Blood browser core.
+// Zero Skia/Blink overhead: builds deterministic z-ordered display lists,
+// culls offscreen commands, bins visible commands into fixed-size tiles,
+// and supports incremental dirty-rect tile invalidation.
+
+pub const DEFAULT_TILE_SIZE: u32 = 256u32
+
+@derive(Copy, Eq)
+pub enum PaintOp {
+    FillRect
+    StrokeRect
+    DrawText
+    PushClip
+    PopClip
+}
+
+pub struct PaintCmd {
+    pub op: PaintOp
+    pub rect: Rect
+    pub color_rgba: u32
+    pub text: str
+    pub z_index: i32
+}
+
+@repr(C)
+@derive(Copy, Eq, Ord, Hash)
+pub struct TileKey {
+    pub tx: u32
+    pub ty: u32
+}
+
+pub struct TileBucket {
+    pub tx: u32
+    pub ty: u32
+    pub cmd_indices: Vec<u32>
+    pub dirty: bool
+}
+
+pub fn TileBucket.key(b: TileBucket) -> TileKey {
+    TileKey { tx: b.tx, ty: b.ty }
+}
+
+/// Compute the pixel-space bounding rectangle of tile `(tx, ty)`.
+pub fn tile_bounds(tx: u32, ty: u32, tile_size: u32) -> Rect {
+    let ts: f64 = tile_size.to_f64()
+    Rect {
+        x: tx.to_f64() * ts
+        y: ty.to_f64() * ts
+        w: ts
+        h: ts
+    }
+}
+
+priv struct IndexedPaintCmd {
+    orig_idx: u64
+    cmd: PaintCmd
+}
+
+priv fn paint_cmp_indexed(a: IndexedPaintCmd, b: IndexedPaintCmd) -> Ordering {
+    if a.cmd.z_index < b.cmd.z_index {
+        .Less
+    } else if a.cmd.z_index > b.cmd.z_index {
+        .Greater
+    } else if a.orig_idx < b.orig_idx {
+        .Less
+    } else if a.orig_idx > b.orig_idx {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+/// Deterministically sort paint commands by ascending `z_index`, preserving
+/// original painter's order for commands with equal `z_index`.
+pub fn sort_display_list(cmds: [PaintCmd]) -> Vec<PaintCmd> {
+    if cmds.is_empty() {
+        return []
+    }
+    let wrapped: Vec<IndexedPaintCmd> = Vec.with_capacity<IndexedPaintCmd>(cmds.len())
+    let i: u64 = 0u64
+    while i < cmds.len() {
+        wrapped.push(IndexedPaintCmd {
+            orig_idx: i
+            cmd: cmds[i].clone()
+        })
+        i += 1u64
+    }
+    wrapped.sort_by { a, b => paint_cmp_indexed(a, b) }
+
+    let out: Vec<PaintCmd> = Vec.with_capacity<PaintCmd>(wrapped.len())
+    let j: u64 = 0u64
+    while j < wrapped.len() {
+        out.push(wrapped[j].cmd.clone())
+        j += 1u64
+    }
+    out
+}
+
+/// Build a deterministically z-sorted display list from laid-out boxes,
+/// per-box RGBA background colors, and per-box `z_index` values.
+/// Boxes with empty border rects or `color_rgba == 0` are omitted.
+pub fn build_display_list_with_z(
+    boxes: [LayoutBox],
+    bg_colors: [u32],
+    z_indices: [i32],
+) -> Vec<PaintCmd> {
+    if boxes.is_empty() {
+        return []
+    }
+    let raw: Vec<PaintCmd> = Vec.with_capacity<PaintCmd>(boxes.len())
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        let color: u32 = if i < bg_colors.len() { bg_colors[i] } else { 0u32 }
+        let r: Rect = boxes[i].border_box
+        if color != 0u32 && !r.is_empty() {
+            let z: i32 = if i < z_indices.len() { z_indices[i] } else { 0i32 }
+            raw.push(PaintCmd {
+                op: .FillRect
+                rect: r
+                color_rgba: color
+                text: ""
+                z_index: z
+            })
+        }
+        i += 1u64
+    }
+    sort_display_list(raw)
+}
+
+/// Build a deterministically z-sorted display list from laid-out boxes and
+/// per-box RGBA background colors (`z_index = 0`, preserving tree paint order).
+pub fn build_display_list(boxes: [LayoutBox], bg_colors: [u32]) -> Vec<PaintCmd> {
+    let empty_z: [i32; 0] = []
+    build_display_list_with_z(boxes, bg_colors, empty_z)
+}
+
+@derive(Copy)
+priv struct TileSpan {
+    valid: bool
+    tx0: u32
+    tx1: u32
+    ty0: u32
+    ty1: u32
+    clipped: Rect
+}
+
+priv fn paint_tile_span_for_rect(
+    r: Rect,
+    vp: Rect,
+    cols: u32,
+    rows: u32,
+    tile_size: u32,
+) -> TileSpan {
+    if !r.intersects(vp) {
+        return TileSpan { valid: false, tx0: 0u32, tx1: 0u32, ty0: 0u32, ty1: 0u32, clipped: Rect.zero() }
+    }
+    let x0: f64 = std.f64.max(0.0, r.x)
+    let y0: f64 = std.f64.max(0.0, r.y)
+    let x1: f64 = std.f64.min(vp.w, r.x + r.w)
+    let y1: f64 = std.f64.min(vp.h, r.y + r.h)
+    let clipped: Rect = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 }
+    if clipped.is_empty() {
+        return TileSpan { valid: false, tx0: 0u32, tx1: 0u32, ty0: 0u32, ty1: 0u32, clipped: Rect.zero() }
+    }
+    let ts: f64 = tile_size.to_f64()
+    let tx0_raw: u32 = (x0 / ts).floor().to_u32()
+    let ty0_raw: u32 = (y0 / ts).floor().to_u32()
+    let tx1_raw: u32 = (x1 / ts).ceil().to_u32()
+    let ty1_raw: u32 = (y1 / ts).ceil().to_u32()
+
+    let tx0: u32 = if tx0_raw < cols { tx0_raw } else { cols }
+    let ty0: u32 = if ty0_raw < rows { ty0_raw } else { rows }
+    let tx1: u32 = if tx1_raw < cols { tx1_raw } else { cols }
+    let ty1: u32 = if ty1_raw < rows { ty1_raw } else { rows }
+
+    if tx0 >= tx1 || ty0 >= ty1 {
+        return TileSpan { valid: false, tx0: 0u32, tx1: 0u32, ty0: 0u32, ty1: 0u32, clipped: Rect.zero() }
+    }
+    TileSpan { valid: true, tx0, tx1, ty0, ty1, clipped }
+}
+
+priv fn paint_append_span(
+    mut buckets: Vec<TileBucket>,
+    span: TileSpan,
+    cols: u32,
+    tile_size: u32,
+    cmd_idx: u32,
+) {
+    if !span.valid {
+        return
+    }
+    let ty: u32 = span.ty0
+    while ty < span.ty1 {
+        let tx: u32 = span.tx0
+        while tx < span.tx1 {
+            let t_rect: Rect = tile_bounds(tx, ty, tile_size)
+            if t_rect.intersects(span.clipped) {
+                let b_idx: u64 = ty.to_u64() * cols.to_u64() + tx.to_u64()
+                buckets[b_idx].cmd_indices.push(cmd_idx)
+            }
+            tx += 1u32
+        }
+        ty += 1u32
+    }
+}
+
+/// Cull offscreen paint commands outside `[0, viewport_w) x [0, viewport_h)`
+/// and bin each visible command ONLY into the `tile_size x tile_size` tiles
+/// it intersects. Returns tile buckets in deterministic row-major order.
+pub fn bin_into_tiles(
+    cmds: [PaintCmd],
+    viewport_w: f64,
+    viewport_h: f64,
+    tile_size: u32,
+) -> Vec<TileBucket> {
+    if tile_size == 0u32
+        || viewport_w.is_nan()
+        || viewport_h.is_nan()
+        || viewport_w.is_infinite()
+        || viewport_h.is_infinite()
+        || viewport_w <= 0.0
+        || viewport_h <= 0.0
+    {
+        return []
+    }
+
+    let ts: f64 = tile_size.to_f64()
+    let cols: u32 = (viewport_w / ts).ceil().to_u32()
+    let rows: u32 = (viewport_h / ts).ceil().to_u32()
+    if cols == 0u32 || rows == 0u32 {
+        return []
+    }
+
+    let total_tiles: u64 = cols.to_u64() * rows.to_u64()
+    let buckets: Vec<TileBucket> = Vec.with_capacity<TileBucket>(total_tiles)
+    let ty_init: u32 = 0u32
+    while ty_init < rows {
+        let tx_init: u32 = 0u32
+        while tx_init < cols {
+            buckets.push(TileBucket {
+                tx: tx_init
+                ty: ty_init
+                cmd_indices: []
+                dirty: false
+            })
+            tx_init += 1u32
+        }
+        ty_init += 1u32
+    }
+
+    let vp: Rect = Rect { x: 0.0, y: 0.0, w: viewport_w, h: viewport_h }
+    let clip_stack: Vec<TileSpan> = []
+
+    let i: u64 = 0u64
+    while i < cmds.len() {
+        let op: PaintOp = cmds[i].op
+        let r: Rect = cmds[i].rect
+        match op {
+            .PushClip => {
+                let span: TileSpan = paint_tile_span_for_rect(r, vp, cols, rows, tile_size)
+                paint_append_span(mut buckets, span, cols, tile_size, i.to_u32())
+                clip_stack.push(span)
+            }
+            .PopClip => {
+                let popped: Option<TileSpan> = (try clip_stack.pop()).ok()
+                if !r.is_empty() {
+                    let span: TileSpan = paint_tile_span_for_rect(r, vp, cols, rows, tile_size)
+                    paint_append_span(mut buckets, span, cols, tile_size, i.to_u32())
+                } else if popped is .Some(span) {
+                    paint_append_span(mut buckets, span, cols, tile_size, i.to_u32())
+                }
+            }
+            .FillRect | .StrokeRect | .DrawText => {
+                let span: TileSpan = paint_tile_span_for_rect(r, vp, cols, rows, tile_size)
+                paint_append_span(mut buckets, span, cols, tile_size, i.to_u32())
+            }
+        }
+        i += 1u64
+    }
+
+    buckets
+}
+
+/// Mark every tile intersecting `dirty_rect` as `dirty = true` for incremental
+/// repainting, and return the total number of tiles that now need
+/// re-rasterization (`dirty == true`).
+pub fn mark_dirty_tiles(mut tiles: Vec<TileBucket>, dirty_rect: Rect, tile_size: u32) -> u32 {
+    let valid_dirty: bool = tile_size > 0u32 && !dirty_rect.is_empty()
+    let dirty_count: u32 = 0u32
+    let i: u64 = 0u64
+    while i < tiles.len() {
+        if valid_dirty {
+            let t_rect: Rect = tile_bounds(tiles[i].tx, tiles[i].ty, tile_size)
+            if t_rect.intersects(dirty_rect) {
+                tiles[i].dirty = true
+            }
+        }
+        if tiles[i].dirty {
+            dirty_count += 1u32
+        }
+        i += 1u64
+    }
+    dirty_count
+}
+
+/// Reset all tile dirty flags after rasterization completes.
+pub fn clear_dirty_tiles(mut tiles: Vec<TileBucket>) {
+    let i: u64 = 0u64
+    while i < tiles.len() {
+        tiles[i].dirty = false
+        i += 1u64
+    }
+}

@@ -2,6 +2,18 @@
 
 All notable changes to `browser-blood-core` (`browser_blood_core`) are documented in this file.
 
+## [0.3.0] - 2026-12-29
+
+### Added — Pure Blood Non-Chromium Browser Engine Subsystems
+- **`dom.blood`**: Streaming HTML5-style tokenizer & flat arena-allocated DOM tree (`DomArena`, `parse_html`, 14 HTML5 void elements, entity decoding, rawtext `<script>`/`<style>`, `DOM_MAX_DEPTH = 256` nesting guard, query helpers).
+- **`css.blood`**: Stylesheet parser & cascade engine (`parse_css`, `selector_specificity`, right-to-left selector matching, `compute_style` with inheritance, specificity, `!important`, inline style precedence, and box shorthands).
+- **`layout.blood`**: Deterministic Block + Flexbox (`FlexRow`/`FlexCol`) box-model layout engine (`compute_layout`, `DisplayMode.None` exclusion, `flex_grow` distribution, `hit_test_layout`).
+- **`paint.blood`**: Viewport-culled 256×256 tiled display-list paint pipeline (`build_display_list`, `bin_into_tiles`, `mark_dirty_tiles` incremental repaint invalidation).
+- **`shield.blood`**: Zero-allocation (`@budget(max_heap_allocs: 0)`) domain-boundary Ad/Tracker Shield (`check_request_shield`, `is_ad_domain`, `is_tracker_domain`, `strip_tracking_query` removing `utm_*`/`fbclid`/`gclid`/`mc_eid`/`msclkid`/`igshid`/`yclid`).
+- **`cache.blood`**: Memory-budgeted content-addressed LRU `ResponseCache` with overflow-safe TTL, immutable `ce://` CID pinning, and two-tier eviction.
+- **`ffi.blood`**: Added C-ABI exports `bbc_shield_check`, `bbc_is_ad_or_tracker_domain`, `bbc_dom_node_count`, and `bbc_css_rule_count` (8 total `bbc_*` symbols).
+- Added 33 new Blood VM unit tests (`dom_css_tests.blood`, `layout_paint_tests.blood`, `shield_cache_tests.blood`) bringing total suite to **48 / 48 PASS**.
+
 ## [0.2.0] - 2026-12-28
 
 ### Added

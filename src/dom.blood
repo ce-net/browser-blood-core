@@ -1,0 +1,830 @@
+namespace browser_blood_core
+
+// Flat cache-friendly arena DOM and streaming HTML5-style tokenizer + tree builder
+// for the Pure Blood non-Chromium browser engine.
+
+/// Sentinel node ID indicating no parent, no child, or no sibling.
+pub const DOM_NONE: u32 = 4_294_967_295u32
+
+/// Maximum nesting depth enforced by `parse_html` so adversarial HTML cannot overflow.
+pub const DOM_MAX_DEPTH: u64 = 256u64
+
+@derive(Copy, Eq)
+pub enum DomKind {
+    Document
+    Element
+    Text
+    Comment
+}
+
+@derive(Eq)
+pub struct DomAttr {
+    pub name: str
+    pub value: str
+}
+
+pub struct DomNode {
+    pub id: u32
+    pub kind: DomKind
+    pub parent: u32
+    pub first_child: u32
+    pub next_sibling: u32
+    pub tag: str
+    pub text: str
+    pub attrs: Vec<DomAttr>
+}
+
+pub struct DomArena {
+    pub nodes: Vec<DomNode>
+}
+
+priv fn dom_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn dom_is_alpha(b: u8) -> bool {
+    (b >= 'A' && b <= 'Z') || (b >= 'a' && b <= 'z')
+}
+
+priv fn dom_lower_byte(b: u8) -> u8 {
+    if b >= 'A' && b <= 'Z' { b + 32u8 } else { b }
+}
+
+priv fn dom_hex_val(b: u8) -> u32 {
+    if b >= '0' && b <= '9' {
+        (b - '0').to_u32()
+    } else if b >= 'A' && b <= 'F' {
+        (b - 'A' + 10u8).to_u32()
+    } else if b >= 'a' && b <= 'f' {
+        (b - 'a' + 10u8).to_u32()
+    } else {
+        255u32
+    }
+}
+
+/// Returns `true` if `tag` (already lowercase) is an HTML5 void element.
+pub fn dom_is_void_tag(tag: str) -> bool {
+    tag == "br"
+        || tag == "hr"
+        || tag == "img"
+        || tag == "input"
+        || tag == "meta"
+        || tag == "link"
+        || tag == "area"
+        || tag == "base"
+        || tag == "col"
+        || tag == "embed"
+        || tag == "param"
+        || tag == "source"
+        || tag == "track"
+        || tag == "wbr"
+}
+
+priv fn dom_push_utf8_codepoint(mut out: std.bytes.Bytes, cp: u32) -> bool {
+    if cp == 0u32 || cp > 0x10_FFFFu32 || (cp >= 0xD800u32 && cp <= 0xDFFFu32) {
+        return false
+    }
+    if cp < 0x80u32 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800u32 {
+        out.push_byte((0xC0u32 | (cp >> 6u32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else if cp < 0x1_0000u32 {
+        out.push_byte((0xE0u32 | (cp >> 12u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    } else {
+        out.push_byte((0xF0u32 | (cp >> 18u32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6u32) & 0x3Fu32)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3Fu32)).to_u8())
+    }
+    true
+}
+
+priv fn dom_decode_entities(raw: view str) -> str {
+    let n: u64 = raw.len()
+    if n == 0u64 || !raw.contains("&") {
+        return raw.to_owned()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = raw.byte(i)
+        if b == '&' {
+            let semi: u64 = n
+            let scan: u64 = i + 1u64
+            let limit: u64 = if i + 12u64 < n { i + 12u64 } else { n }
+            while scan < limit {
+                let sb: u8 = raw.byte(scan)
+                if sb == ';' {
+                    semi = scan
+                    break
+                }
+                if sb == '&' || sb == '<' || dom_is_ws(sb) {
+                    break
+                }
+                scan += 1u64
+            }
+            if semi < n && semi > i + 1u64 {
+                let ent: view str = raw[i + 1u64..semi]
+                let decoded: bool = false
+                if ent == "amp" {
+                    out.push_byte('&')
+                    decoded = true
+                } else if ent == "lt" {
+                    out.push_byte('<')
+                    decoded = true
+                } else if ent == "gt" {
+                    out.push_byte('>')
+                    decoded = true
+                } else if ent == "quot" {
+                    out.push_byte('"')
+                    decoded = true
+                } else if ent == "apos" {
+                    out.push_byte('\'')
+                    decoded = true
+                } else if ent == "nbsp" {
+                    out.push_byte(0xC2u8)
+                    out.push_byte(0xA0u8)
+                    decoded = true
+                } else if ent.len() >= 2u64 && ent.byte(0u64) == '#' {
+                    let b1: u8 = ent.byte(1u64)
+                    if (b1 == 'x' || b1 == 'X') && ent.len() >= 3u64 {
+                        let cp: u32 = 0u32
+                        let ok: bool = true
+                        let k: u64 = 2u64
+                        while k < ent.len() {
+                            let d: u32 = dom_hex_val(ent.byte(k))
+                            if d >= 16u32 || cp > 0x10_FFFFu32 {
+                                ok = false
+                                break
+                            }
+                            cp = cp * 16u32 + d
+                            k += 1u64
+                        }
+                        if ok {
+                            decoded = dom_push_utf8_codepoint(mut out, cp)
+                        }
+                    } else {
+                        let cp: u32 = 0u32
+                        let ok: bool = true
+                        let k: u64 = 1u64
+                        while k < ent.len() {
+                            let ch: u8 = ent.byte(k)
+                            if ch < '0' || ch > '9' || cp > 0x10_FFFFu32 {
+                                ok = false
+                                break
+                            }
+                            cp = cp * 10u32 + (ch - '0').to_u32()
+                            k += 1u64
+                        }
+                        if ok {
+                            decoded = dom_push_utf8_codepoint(mut out, cp)
+                        }
+                    }
+                }
+                if decoded {
+                    i = semi + 1u64
+                } else {
+                    out.push_byte('&')
+                    i += 1u64
+                }
+            } else {
+                out.push_byte('&')
+                i += 1u64
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => raw.to_owned()
+    }
+}
+
+priv fn dom_append_node(
+    mut nodes: Vec<DomNode>,
+    mut last_children: Vec<u32>,
+    parent_id: u32,
+    kind: DomKind,
+    move tag: str,
+    move text: str,
+    move attrs: Vec<DomAttr>,
+) -> u32 {
+    let id: u32 = nodes.len().to_u32()
+    nodes.push(DomNode {
+        id: id
+        kind: kind
+        parent: parent_id
+        first_child: DOM_NONE
+        next_sibling: DOM_NONE
+        tag: move tag
+        text: move text
+        attrs: move attrs
+    })
+    last_children.push(DOM_NONE)
+    if parent_id != DOM_NONE {
+        let p: u64 = parent_id.to_u64()
+        if p < nodes.len() {
+            let prev_last: u32 = last_children[p]
+            if prev_last == DOM_NONE {
+                nodes[p].first_child = id
+            } else {
+                let prev_idx: u64 = prev_last.to_u64()
+                if prev_idx < nodes.len() {
+                    nodes[prev_idx].next_sibling = id
+                }
+            }
+            last_children[p] = id
+        }
+    }
+    id
+}
+
+priv fn dom_append_text(
+    mut nodes: Vec<DomNode>,
+    mut last_children: Vec<u32>,
+    parent_id: u32,
+    move text: str,
+) {
+    if text.is_empty() {
+        return
+    }
+    if parent_id != DOM_NONE {
+        let p: u64 = parent_id.to_u64()
+        if p < last_children.len() {
+            let prev_last: u32 = last_children[p]
+            if prev_last != DOM_NONE {
+                let prev_idx: u64 = prev_last.to_u64()
+                if prev_idx < nodes.len() && nodes[prev_idx].kind is .Text {
+                    nodes[prev_idx].text.push(text)
+                    return
+                }
+            }
+        }
+    }
+    let _id: u32 = dom_append_node(
+        mut nodes,
+        mut last_children,
+        parent_id,
+        .Text,
+        move "",
+        move text,
+        move [],
+    )
+}
+
+priv fn dom_attrs_has_name(attrs: Vec<DomAttr>, name: str) -> bool {
+    let i: u64 = 0u64
+    while i < attrs.len() {
+        if attrs[i].name == name {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn dom_match_ci_at(input: str, offset: u64, lower_target: str) -> bool {
+    let tlen: u64 = lower_target.len()
+    if offset + tlen > input.len() {
+        return false
+    }
+    let k: u64 = 0u64
+    while k < tlen {
+        if dom_lower_byte(input.byte(offset + k)) != lower_target.byte(k) {
+            return false
+        }
+        k += 1u64
+    }
+    true
+}
+
+priv fn dom_find_rawtext_end(input: str, start: u64, lower_tag: str) -> (u64, u64) {
+    let n: u64 = input.len()
+    let tlen: u64 = lower_tag.len()
+    let i: u64 = start
+    while i < n {
+        if input.byte(i) == '<' && i + 2u64 + tlen <= n && input.byte(i + 1u64) == '/' {
+            if dom_match_ci_at(input, i + 2u64, lower_tag) {
+                let after: u64 = i + 2u64 + tlen
+                let valid_boundary: bool = if after >= n {
+                    true
+                } else {
+                    let ab: u8 = input.byte(after)
+                    dom_is_ws(ab) || ab == '/' || ab == '>'
+                }
+                if valid_boundary {
+                    let j: u64 = after
+                    while j < n && input.byte(j) != '>' {
+                        j += 1u64
+                    }
+                    let next_pos: u64 = if j < n { j + 1u64 } else { n }
+                    return (i, next_pos)
+                }
+            }
+        }
+        i += 1u64
+    }
+    (n, n)
+}
+
+priv fn dom_find_bytes_from(input: str, start: u64, needle: str) -> u64 {
+    input.find_from(needle, start) catch { NotFound { .. } => input.len() }
+}
+
+priv fn dom_stack_find_tag(nodes: Vec<DomNode>, stack: Vec<u32>, tag: str) -> u64 {
+    let idx: u64 = stack.len()
+    while idx > 1u64 {
+        idx -= 1u64
+        let nid: u64 = stack[idx].to_u64()
+        if nid < nodes.len() && nodes[nid].tag == tag {
+            return idx
+        }
+    }
+    0u64
+}
+
+/// Streaming HTML5-style tokenizer and flat-arena tree builder.
+/// Safely handles void elements, self-closing tags, quoted/unquoted/boolean attributes,
+/// comments, rawtext `<script>`/`<style>`, malformed/unclosed tags, and deep nesting
+/// (capped at `DOM_MAX_DEPTH = 256`).
+pub fn parse_html(input: str) -> DomArena {
+    let n: u64 = input.len()
+    let est_nodes: u64 = if n > 64u64 { n / 16u64 + 8u64 } else { 8u64 }
+    let nodes: Vec<DomNode> = Vec.with_capacity<DomNode>(est_nodes)
+    let last_children: Vec<u32> = Vec.with_capacity<u32>(est_nodes)
+    let _doc: u32 = dom_append_node(
+        mut nodes,
+        mut last_children,
+        DOM_NONE,
+        .Document,
+        move "",
+        move "",
+        move [],
+    )
+    let stack: Vec<u32> = Vec.with_capacity<u32>(32u64)
+    stack.push(0u32)
+    let overflow_depth: u64 = 0u64
+
+    let pos: u64 = 0u64
+    while pos < n {
+        let cur_parent: u32 = stack[stack.len() - 1u64]
+        if input.byte(pos) != '<' {
+            let start: u64 = pos
+            while pos < n && input.byte(pos) != '<' {
+                pos += 1u64
+            }
+            let raw_text: view str = input[start..pos]
+            let decoded: str = dom_decode_entities(raw_text)
+            dom_append_text(mut nodes, mut last_children, cur_parent, move decoded)
+        } else if pos + 1u64 >= n {
+            // Trailing `<` at EOF -> literal text
+            dom_append_text(mut nodes, mut last_children, cur_parent, move "<")
+            pos = n
+        } else {
+            let next_b: u8 = input.byte(pos + 1u64)
+            if next_b == '!' {
+                // HTML comment `<!-- ... -->`
+                if pos + 4u64 <= n && input.byte(pos + 2u64) == '-' && input.byte(pos + 3u64) == '-' {
+                    let body_start: u64 = pos + 4u64
+                    if body_start < n && input.byte(body_start) == '>' {
+                        let _c: u32 = dom_append_node(
+                            mut nodes,
+                            mut last_children,
+                            cur_parent,
+                            .Comment,
+                            move "",
+                            move "",
+                            move [],
+                        )
+                        pos = body_start + 1u64
+                    } else if body_start + 1u64 < n
+                        && input.byte(body_start) == '-'
+                        && input.byte(body_start + 1u64) == '>'
+                    {
+                        let _c: u32 = dom_append_node(
+                            mut nodes,
+                            mut last_children,
+                            cur_parent,
+                            .Comment,
+                            move "",
+                            move "",
+                            move [],
+                        )
+                        pos = body_start + 2u64
+                    } else {
+                        let end_pos: u64 = dom_find_bytes_from(input, body_start, "-->")
+                        let comment_view: view str = input[body_start..end_pos]
+                        let comment_str: str = comment_view.to_owned()
+                        let _c: u32 = dom_append_node(
+                            mut nodes,
+                            mut last_children,
+                            cur_parent,
+                            .Comment,
+                            move "",
+                            move comment_str,
+                            move [],
+                        )
+                        pos = if end_pos + 3u64 <= n { end_pos + 3u64 } else { n }
+                    }
+                } else if pos + 9u64 <= n && dom_match_ci_at(input, pos, "<![cdata[") {
+                    let body_start: u64 = pos + 9u64
+                    let end_pos: u64 = dom_find_bytes_from(input, body_start, "]]>")
+                    let cdata_view: view str = input[body_start..end_pos]
+                    let cdata_str: str = cdata_view.to_owned()
+                    dom_append_text(mut nodes, mut last_children, cur_parent, move cdata_str)
+                    pos = if end_pos + 3u64 <= n { end_pos + 3u64 } else { n }
+                } else {
+                    // DOCTYPE or other declaration: skip cleanly to `>`
+                    let j: u64 = pos + 2u64
+                    while j < n && input.byte(j) != '>' {
+                        j += 1u64
+                    }
+                    pos = if j < n { j + 1u64 } else { n }
+                }
+            } else if next_b == '?' {
+                // Processing instruction: skip cleanly to `>`
+                let j: u64 = pos + 2u64
+                while j < n && input.byte(j) != '>' {
+                    j += 1u64
+                }
+                pos = if j < n { j + 1u64 } else { n }
+            } else if next_b == '/' {
+                // Closing tag `</tag ...>`
+                let j: u64 = pos + 2u64
+                if j < n && dom_is_alpha(input.byte(j)) {
+                    let name_start: u64 = j
+                    while j < n {
+                        let cb: u8 = input.byte(j)
+                        if dom_is_ws(cb) || cb == '/' || cb == '>' {
+                            break
+                        }
+                        j += 1u64
+                    }
+                    let tag_view: view str = input[name_start..j]
+                    let close_tag: str = ascii_lower(tag_view)
+                    while j < n && input.byte(j) != '>' {
+                        j += 1u64
+                    }
+                    pos = if j < n { j + 1u64 } else { n }
+
+                    if overflow_depth > 0u64 {
+                        let top_id: u64 = stack[stack.len() - 1u64].to_u64()
+                        if top_id < nodes.len() && nodes[top_id].tag == close_tag {
+                            overflow_depth -= 1u64
+                        } else {
+                            let match_idx: u64 = dom_stack_find_tag(nodes, stack, close_tag)
+                            if match_idx > 0u64 {
+                                overflow_depth = 0u64
+                                stack.truncate(match_idx)
+                            }
+                        }
+                    } else {
+                        let match_idx: u64 = dom_stack_find_tag(nodes, stack, close_tag)
+                        if match_idx > 0u64 {
+                            stack.truncate(match_idx)
+                        }
+                    }
+                } else {
+                    // Malformed close tag `</>` or `</123>`: skip to `>`
+                    while j < n && input.byte(j) != '>' {
+                        j += 1u64
+                    }
+                    pos = if j < n { j + 1u64 } else { n }
+                }
+            } else if dom_is_alpha(next_b) {
+                // Opening tag `<tag attrs...>`
+                let j: u64 = pos + 1u64
+                let name_start: u64 = j
+                while j < n {
+                    let tb: u8 = input.byte(j)
+                    if dom_is_ws(tb) || tb == '/' || tb == '>' {
+                        break
+                    }
+                    j += 1u64
+                }
+                let tag_view: view str = input[name_start..j]
+                let tag: str = ascii_lower(tag_view)
+                let attrs: Vec<DomAttr> = []
+                let self_closing: bool = false
+                let closed_gt: bool = false
+
+                while j < n {
+                    while j < n && dom_is_ws(input.byte(j)) {
+                        j += 1u64
+                    }
+                    if j >= n {
+                        break
+                    }
+                    let ab: u8 = input.byte(j)
+                    if ab == '>' {
+                        closed_gt = true
+                        j += 1u64
+                        break
+                    }
+                    if ab == '/' {
+                        if j + 1u64 < n && input.byte(j + 1u64) == '>' {
+                            self_closing = true
+                            closed_gt = true
+                            j += 2u64
+                            break
+                        }
+                        j += 1u64
+                        continue
+                    }
+                    // Attribute name
+                    let aname_start: u64 = j
+                    while j < n {
+                        let nb: u8 = input.byte(j)
+                        if dom_is_ws(nb) || nb == '=' || nb == '/' || nb == '>' {
+                            break
+                        }
+                        j += 1u64
+                    }
+                    if j == aname_start {
+                        // Unexpected stray `=`: consume to guarantee progress
+                        j += 1u64
+                        continue
+                    }
+                    let aname_view: view str = input[aname_start..j]
+                    let aname: str = ascii_lower(aname_view)
+
+                    while j < n && dom_is_ws(input.byte(j)) {
+                        j += 1u64
+                    }
+                    let aval: str = ""
+                    if j < n && input.byte(j) == '=' {
+                        j += 1u64
+                        while j < n && dom_is_ws(input.byte(j)) {
+                            j += 1u64
+                        }
+                        if j < n {
+                            let qb: u8 = input.byte(j)
+                            if qb == '"' || qb == '\'' {
+                                j += 1u64
+                                let vstart: u64 = j
+                                while j < n && input.byte(j) != qb {
+                                    j += 1u64
+                                }
+                                let vview: view str = input[vstart..j]
+                                aval = dom_decode_entities(vview)
+                                if j < n && input.byte(j) == qb {
+                                    j += 1u64
+                                }
+                            } else {
+                                let vstart: u64 = j
+                                while j < n {
+                                    let vb: u8 = input.byte(j)
+                                    if dom_is_ws(vb) || vb == '>' {
+                                        break
+                                    }
+                                    j += 1u64
+                                }
+                                let vview: view str = input[vstart..j]
+                                aval = dom_decode_entities(vview)
+                            }
+                        }
+                    }
+                    if !dom_attrs_has_name(attrs, aname) {
+                        attrs.push(DomAttr { name: move aname, value: move aval })
+                    }
+                }
+                pos = j
+
+                let is_rawtext: bool = tag == "script" || tag == "style"
+                let is_void: bool = dom_is_void_tag(tag)
+                let el_id: u32 = dom_append_node(
+                    mut nodes,
+                    mut last_children,
+                    cur_parent,
+                    .Element,
+                    move tag,
+                    move "",
+                    move attrs,
+                )
+
+                if is_rawtext && !self_closing && closed_gt {
+                    let raw_tag: str = nodes[el_id.to_u64()].tag.clone()
+                    let (content_end, next_pos) = dom_find_rawtext_end(input, pos, raw_tag)
+                    if content_end > pos {
+                        let raw_view: view str = input[pos..content_end]
+                        let raw_str: str = raw_view.to_owned()
+                        dom_append_text(mut nodes, mut last_children, el_id, move raw_str)
+                    }
+                    pos = next_pos
+                } else if !self_closing && !is_void && closed_gt {
+                    if stack.len() < DOM_MAX_DEPTH {
+                        stack.push(el_id)
+                    } else {
+                        overflow_depth += 1u64
+                    }
+                }
+            } else {
+                // Literal `<` not starting a tag (e.g. `1 < 2`)
+                dom_append_text(mut nodes, mut last_children, cur_parent, move "<")
+                pos += 1u64
+            }
+        }
+    }
+
+    DomArena { nodes: move nodes }
+}
+
+/// Returns total number of nodes in the arena (including root `Document`).
+pub fn dom_node_count(arena: DomArena) -> u64 {
+    arena.nodes.len()
+}
+
+/// Finds all element node IDs matching `tag` (ASCII case-insensitive) in document order.
+pub fn dom_find_by_tag(arena: DomArena, tag: str) -> Vec<u32> {
+    let want: str = ascii_lower(tag.trim())
+    if want.is_empty() {
+        return []
+    }
+    let out: Vec<u32> = []
+    let i: u64 = 0u64
+    while i < arena.nodes.len() {
+        if arena.nodes[i].kind is .Element && arena.nodes[i].tag == want {
+            out.push(arena.nodes[i].id)
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Gets the attribute value for `name` (ASCII case-insensitive) on `node_id`.
+pub fn dom_get_attr(arena: DomArena, node_id: u32, name: str) -> Option<str> {
+    let idx: u64 = node_id.to_u64()
+    if node_id == DOM_NONE || idx >= arena.nodes.len() {
+        return .None
+    }
+    let want: str = ascii_lower(name)
+    let i: u64 = 0u64
+    while i < arena.nodes[idx].attrs.len() {
+        if arena.nodes[idx].attrs[i].name == want {
+            return .Some(arena.nodes[idx].attrs[i].value.clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Finds the first element node ID with exact `id` attribute equal to `id`.
+pub fn dom_find_by_id(arena: DomArena, id: str) -> Option<u32> {
+    if id.is_empty() {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i < arena.nodes.len() {
+        if arena.nodes[i].kind is .Element {
+            let j: u64 = 0u64
+            while j < arena.nodes[i].attrs.len() {
+                if arena.nodes[i].attrs[j].name == "id" && arena.nodes[i].attrs[j].value == id {
+                    return .Some(arena.nodes[i].id)
+                }
+                j += 1u64
+            }
+        }
+        i += 1u64
+    }
+    .None
+}
+
+/// Returns `true` if `node_id` has `class_name` as a whitespace-separated token in its `class` attribute.
+pub fn dom_has_class(arena: DomArena, node_id: u32, class_name: str) -> bool {
+    if class_name.is_empty() {
+        return false
+    }
+    let ci: u64 = 0u64
+    while ci < class_name.len() {
+        if dom_is_ws(class_name.byte(ci)) {
+            return false
+        }
+        ci += 1u64
+    }
+    let .Some(cls_val) = dom_get_attr(arena, node_id, "class") else { return false }
+    let n: u64 = cls_val.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && dom_is_ws(cls_val.byte(i)) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !dom_is_ws(cls_val.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let tok: view str = cls_val[start..i]
+            if tok == class_name {
+                return true
+            }
+        }
+    }
+    false
+}
+
+/// Returns direct child node IDs of `node_id` in document order.
+pub fn dom_children(arena: DomArena, node_id: u32) -> Vec<u32> {
+    let idx: u64 = node_id.to_u64()
+    if node_id == DOM_NONE || idx >= arena.nodes.len() {
+        return []
+    }
+    let out: Vec<u32> = []
+    let cur: u32 = arena.nodes[idx].first_child
+    let guard: u64 = 0u64
+    let max_steps: u64 = arena.nodes.len()
+    while cur != DOM_NONE && guard < max_steps {
+        let cidx: u64 = cur.to_u64()
+        if cidx >= arena.nodes.len() {
+            break
+        }
+        out.push(cur)
+        cur = arena.nodes[cidx].next_sibling
+        guard += 1u64
+    }
+    out
+}
+
+/// Extracts concatenated descendant text content of `node_id` iteratively (zero recursion).
+/// For `.Text` or `.Comment` nodes, returns the node's own text.
+/// For `.Document` or `.Element` nodes, concatenates all descendant `.Text` nodes (ignoring `.Comment`).
+pub fn dom_text_content(arena: DomArena, node_id: u32) -> str {
+    let idx: u64 = node_id.to_u64()
+    if node_id == DOM_NONE || idx >= arena.nodes.len() {
+        return ""
+    }
+    if arena.nodes[idx].kind is .Text | .Comment {
+        return arena.nodes[idx].text.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.new()
+    let cur: u32 = arena.nodes[idx].first_child
+    let steps: u64 = 0u64
+    let max_steps: u64 = arena.nodes.len() * 2u64 + 4u64
+    while cur != DOM_NONE && cur != node_id && steps < max_steps {
+        steps += 1u64
+        let cidx: u64 = cur.to_u64()
+        if cidx >= arena.nodes.len() {
+            break
+        }
+        if arena.nodes[cidx].kind is .Text {
+            out.push_str(arena.nodes[cidx].text)
+        }
+        let fc: u32 = arena.nodes[cidx].first_child
+        if fc != DOM_NONE && !(arena.nodes[cidx].kind is .Comment) {
+            cur = fc
+        } else {
+            let next: u32 = DOM_NONE
+            let walk: u32 = cur
+            let wsteps: u64 = 0u64
+            while walk != DOM_NONE && walk != node_id && wsteps <= DOM_MAX_DEPTH + 4u64 {
+                wsteps += 1u64
+                let widx: u64 = walk.to_u64()
+                if widx >= arena.nodes.len() {
+                    break
+                }
+                let sib: u32 = arena.nodes[widx].next_sibling
+                if sib != DOM_NONE {
+                    next = sib
+                    break
+                }
+                walk = arena.nodes[widx].parent
+            }
+            cur = next
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            "?"
+        }
+    }
+}
+
+/// Computes the maximum parent-chain depth across all nodes in the arena.
+pub fn dom_max_depth(arena: DomArena) -> u32 {
+    let best: u32 = 0u32
+    let n: u64 = arena.nodes.len()
+    let i: u64 = 0u64
+    while i < n {
+        let d: u32 = 0u32
+        let p: u32 = arena.nodes[i].parent
+        let guard: u64 = 0u64
+        while p != DOM_NONE && guard < n {
+            let pidx: u64 = p.to_u64()
+            if pidx >= n {
+                break
+            }
+            d += 1u32
+            p = arena.nodes[pidx].parent
+            guard += 1u64
+        }
+        if d > best {
+            best = d
+        }
+        i += 1u64
+    }
+    best
+}

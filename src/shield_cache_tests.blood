@@ -1,0 +1,378 @@
+namespace browser_blood_core
+
+// Thorough unit tests for `shield.blood` (Ad, Tracker & Fingerprinter Shield)
+// and `cache.blood` (Content-Addressed Memory-Budgeted LRU Response Cache).
+
+@budget(max_heap_allocs: 0)
+priv fn sc_zero_alloc_shield_check(
+    host: str,
+    path: str,
+    is_third_party: bool,
+    is_ce_native: bool,
+) -> ShieldDecision {
+    check_request_shield(host, path, is_third_party, is_ce_native)
+}
+
+priv fn sc_make_entry(
+    key: str,
+    cid: str,
+    body_len: u64,
+    created_ms: u64,
+    ttl_ms: u64,
+    last_hit_ms: u64,
+    immutable_ce: bool,
+) -> CacheEntry {
+    CacheEntry {
+        key: key.clone()
+        cid: cid.clone()
+        content_type: "text/html"
+        body_len: body_len
+        created_ms: created_ms
+        ttl_ms: ttl_ms
+        last_hit_ms: last_hit_ms
+        immutable_ce: immutable_ce
+    }
+}
+
+// --- Shield: exact + subdomain blocking & case-insensitivity ---
+
+test "shield blocks exact and subdomain ad and tracker domains case-insensitively with zero allocs" {
+    // Ad domains: exact, subdomain, uppercase, trailing dot, explicit port
+    assert(sc_zero_alloc_shield_check("doubleclick.net", "/ad", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("sub.doubleclick.net", "/gampad/ads", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("AD.SUB.DOUBLECLICK.NET.", "/js", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("pagead2.googlesyndication.com:443", "/pagead/js", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("ads.twitter.com", "/uwt.js", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("cdn.taboola.com", "/libtrc", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("widgets.outbrain.com", "/outbrain.js", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("static.criteo.net", "/js/ld/ld.js", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("gum.criteo.com", "/sync", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("ib.adnxs.com", "/ut/v3", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("c.amazon-adsystem.com", "/aax2/apstag.js", true, false) == .BlockAd)
+
+    // Tracker / telemetry domains: exact, subdomain, mixed case
+    assert(sc_zero_alloc_shield_check("google-analytics.com", "/g/collect", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("www.google-analytics.com", "/analytics.js", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("www.googletagmanager.com", "/gtm.js?id=GTM-1", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("facebook.net", "/sdk.js", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("Connect.Facebook.NET", "/en_US/fbevents.js", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("analytics.tiktok.com", "/i18n/pixel/events.js", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("static.hotjar.com", "/c/hotjar.js", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("api-js.mixpanel.com", "/track", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("api.segment.io", "/v1/t", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("sb.scorecardresearch.com", "/beacon.js", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("secure.quantserve.com", "/quant.js", true, false) == .BlockTracker)
+
+    assert(is_ad_domain("doubleclick.net"))
+    assert(is_ad_domain("a.b.doubleclick.net"))
+    assert(is_tracker_domain("connect.facebook.net"))
+    assert(is_tracker_domain("API.SEGMENT.IO"))
+}
+
+// --- Shield: strict domain-boundary anti-false-positive checks ---
+
+test "shield domain-boundary matching prevents false positives on lookalike domains" {
+    assert(!is_ad_domain("notdoubleclick.net"))
+    assert(!is_ad_domain("mydoubleclick.net"))
+    assert(!is_ad_domain("doubleclick.net.example.com"))
+    assert(!is_ad_domain("notadnxs.com"))
+    assert(!is_ad_domain("notcriteo.com"))
+    assert(!is_tracker_domain("notgoogle-analytics.com"))
+    assert(!is_tracker_domain("mysegment.io"))
+    assert(!is_tracker_domain("hotjar.com.evil.org"))
+    assert(!is_tracker_domain("myfacebook.net"))
+
+    assert(sc_zero_alloc_shield_check("notdoubleclick.net", "/index.html", false, false) == .Allow)
+    assert(sc_zero_alloc_shield_check("notdoubleclick.net", "/app.js", true, false) == .Allow)
+    assert(sc_zero_alloc_shield_check("mysegment.io", "/docs", false, false) == .Allow)
+    assert(sc_zero_alloc_shield_check("shop.example.se", "/collections/shoes", true, false) == .Allow)
+    assert(sc_zero_alloc_shield_check("example.com", "/scripts/beacon.js", false, false) == .Allow)
+}
+
+// --- Shield: ce:// native fast-path & third-party heuristics ---
+
+test "shield always fast-path allows ce:// native routes and blocks third-party beacons" {
+    // Native ce:// routes bypass all domain, path, and query rules with zero allocs
+    assert(sc_zero_alloc_shield_check("doubleclick.net", "/ad?utm_source=test", true, true) == .Allow)
+    assert(sc_zero_alloc_shield_check("foreman", "/tasks?utm_campaign=sprint", false, true) == .Allow)
+    assert(sc_zero_alloc_shield_check("market.ce", "/api/collect", true, true) == .Allow)
+
+    // Third-party tracker scripts, beacons, and telemetry subdomains are blocked
+    assert(sc_zero_alloc_shield_check("cdn.vendor.example", "/lib/analytics.js", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("cdn.vendor.example", "/v2/beacon.js?id=1", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("cdn.vendor.example", "/v1/collect?e=pv", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("cdn.vendor.example", "/static/fingerprint.js", true, false) == .BlockTracker)
+    assert(sc_zero_alloc_shield_check("telemetry.vendor.example", "/ingest", true, false) == .BlockTracker)
+
+    // Third-party ad scripts and ad subdomains are blocked
+    assert(sc_zero_alloc_shield_check("cdn.vendor.example", "/pagead/js/loader.js", true, false) == .BlockAd)
+    assert(sc_zero_alloc_shield_check("ads.vendor.example", "/banner.png", true, false) == .BlockAd)
+
+    // Non-blocked request carrying tracking query parameters signals StripTrackingParams
+    assert(
+        sc_zero_alloc_shield_check("news.example.com", "/story?id=42&utm_source=feed", false, false)
+            == .StripTrackingParams
+    )
+    assert(
+        sc_zero_alloc_shield_check("news.example.com", "/story?fbclid=xyz123#comments", false, false)
+            == .StripTrackingParams
+    )
+}
+
+// --- Shield: tracking query parameter stripping ---
+
+test "strip_tracking_query removes tracking params while preserving real params and fragments" {
+    // No query or no tracking params -> exact pass-through
+    assert(strip_tracking_query("https://example.com/path") == "https://example.com/path")
+    assert(strip_tracking_query("https://example.com/path#top") == "https://example.com/path#top")
+    assert(
+        strip_tracking_query("https://example.com/search?q=blood&page=2#results")
+            == "https://example.com/search?q=blood&page=2#results"
+    )
+
+    // Strip all required tracking params (case-insensitive) while keeping real params & #hash
+    assert(
+        strip_tracking_query(
+            "https://example.com/post?id=99&utm_source=x&UTM_MEDIUM=email&utm_campaign=launch&lang=en#sec-2"
+        ) == "https://example.com/post?id=99&lang=en#sec-2"
+    )
+    assert(
+        strip_tracking_query(
+            "https://shop.example.se/item?sku=A1&fbclid=fb1&gclid=g2&mc_eid=m3&msclkid=ms4&igshid=ig5&yclid=y6&color=red#buy"
+        ) == "https://shop.example.se/item?sku=A1&color=red#buy"
+    )
+
+    // All params stripped -> removes `?` cleanly and keeps `#fragment`
+    assert(strip_tracking_query("https://example.com/a?utm_source=nl&fbclid=123") == "https://example.com/a")
+    assert(
+        strip_tracking_query("https://example.com/a?utm_source=nl&gclid=123#heading")
+            == "https://example.com/a#heading"
+    )
+
+    // Do not strip lookalike legitimate keys, bare `utm`, or `?` inside a fragment
+    assert(
+        strip_tracking_query("https://example.com/p?my_utm_source=1&fbclid2=2&utm=keep&utm_term=drop")
+            == "https://example.com/p?my_utm_source=1&fbclid2=2&utm=keep"
+    )
+    assert(
+        strip_tracking_query("https://example.com/app#route?utm_source=in_hash")
+            == "https://example.com/app#route?utm_source=in_hash"
+    )
+    // Preserve UTF-8 query values, `=` inside values, and handle valueless tracking params
+    assert(
+        strip_tracking_query("https://example.se/s?city=Göteborg&fbclid&next=a=b&utm_source=se#h")
+            == "https://example.se/s?city=Göteborg&next=a=b#h"
+    )
+}
+
+// --- Cache: hit, miss, TTL expiration, and overflow-safe created_ms + ttl_ms ---
+
+test "cache hit, miss, TTL expiration, and overflow-safe expiry timestamps" {
+    let c: ResponseCache = cache_new(4096u64)
+
+    // Initial miss
+    assert(cache_get(mut c, "https://example.com/a", 1000u64) == -1i64)
+    assert(c.hits == 0u64 && c.misses == 1u64)
+
+    // Put mutable entry with TTL 500ms
+    let ok: bool = cache_put(
+        mut c,
+        sc_make_entry("https://example.com/a", "cid-a", 256u64, 1000u64, 500u64, 1000u64, false),
+    )
+    assert(ok)
+    assert(c.used_bytes == 256u64)
+
+    // Valid hit before TTL boundary (1499ms < 1000 + 500) updates last_hit_ms & hits
+    let idx: i64 = cache_get(mut c, "https://example.com/a", 1499u64)
+    assert(idx == 0i64)
+    assert(c.entries[0u64].last_hit_ms == 1499u64)
+    assert(c.hits == 1u64 && c.misses == 1u64)
+
+    // Expired at exact TTL boundary (1500ms >= 1000 + 500) evicts stale entry and counts miss
+    assert(cache_get(mut c, "https://example.com/a", 1500u64) == -1i64)
+    assert(c.misses == 2u64)
+    assert(c.used_bytes == 0u64)
+    assert(c.entries.is_empty())
+
+    // Overflow-safety test: created_ms + ttl_ms would overflow u64 if added naively!
+    let near_max: u64 = std.u64.MAX - 10u64
+    assert(
+        cache_put(
+            mut c,
+            sc_make_entry("https://example.com/ovf", "cid-ovf", 128u64, near_max, 1000u64, near_max, false),
+        )
+    )
+    assert(cache_get(mut c, "https://example.com/ovf", std.u64.MAX) == 0i64)
+    assert(
+        cache_put(
+            mut c,
+            sc_make_entry("https://example.com/maxttl", "cid-mt", 128u64, 5000u64, std.u64.MAX, 5000u64, false),
+        )
+    )
+    assert(cache_get(mut c, "https://example.com/maxttl", std.u64.MAX) == 1i64)
+}
+
+// --- Cache: immutable ce:// CID pinning ---
+
+test "cache pins immutable ce:// CID entries against TTL expiry and ahead of mutable LRU" {
+    let c: ResponseCache = cache_new(1000u64)
+
+    // Immutable ce:// entry with ttl_ms = 0 and oldest timestamp t = 10
+    assert(
+        cache_put(
+            mut c,
+            sc_make_entry("ce://foreman/app.wasm", "b3:deadbeef01", 400u64, 10u64, 0u64, 10u64, true),
+        )
+    )
+    // Mutable HTTP entry with much newer timestamp t = 500
+    assert(
+        cache_put(
+            mut c,
+            sc_make_entry("https://cdn.example.com/img.png", "b3:http01", 400u64, 500u64, 60000u64, 500u64, false),
+        )
+    )
+
+    // Immutable ce:// entry never expires even at u64::MAX
+    let ce_idx: i64 = cache_get(mut c, "ce://foreman/app.wasm", std.u64.MAX)
+    assert(ce_idx == 0i64)
+    assert(cache_find_by_cid(c, "b3:deadbeef01") == 0i64)
+
+    // Reset ce:// entry last_hit_ms back to 10 via re-put to verify pinning priority over newer HTTP entry
+    assert(
+        cache_put(
+            mut c,
+            sc_make_entry("ce://foreman/app.wasm", "b3:deadbeef01", 400u64, 10u64, 0u64, 10u64, true),
+        )
+    )
+
+    // Inserting 500-byte entry requires 300 bytes freed (used=800, max=1000).
+    // Mutable HTTP entry (t=500) must be evicted BEFORE older pinned immutable_ce entry (t=10)!
+    assert(
+        cache_put(
+            mut c,
+            sc_make_entry("https://cdn.example.com/hero.jpg", "b3:http02", 500u64, 600u64, 60000u64, 600u64, false),
+        )
+    )
+    assert(c.used_bytes == 900u64)
+    assert(c.evictions == 1u64)
+    assert(cache_find_by_cid(c, "b3:deadbeef01") >= 0i64)
+    assert(cache_find_by_cid(c, "b3:http01") == -1i64)
+
+    // When only immutable_ce entries remain, fallback LRU eviction prevents budget deadlock
+    let p: ResponseCache = cache_new(600u64)
+    assert(cache_put(mut p, sc_make_entry("ce://a", "b3:a", 400u64, 1u64, 0u64, 10u64, true)))
+    assert(cache_put(mut p, sc_make_entry("ce://b", "b3:b", 400u64, 2u64, 0u64, 20u64, true)))
+    assert(p.used_bytes == 400u64 && p.evictions == 1u64)
+    assert(cache_find_by_cid(p, "b3:a") == -1i64 && cache_find_by_cid(p, "b3:b") == 0i64)
+}
+
+// --- Cache: LRU eviction under memory pressure & invalidation ---
+
+test "cache evicts least-recently-used entries deterministically under memory pressure" {
+    let c: ResponseCache = cache_new(1000u64)
+
+    assert(cache_put(mut c, sc_make_entry("k1", "c1", 300u64, 10u64, 99999u64, 100u64, false)))
+    assert(cache_put(mut c, sc_make_entry("k2", "c2", 300u64, 20u64, 99999u64, 200u64, false)))
+    assert(cache_put(mut c, sc_make_entry("k3", "c3", 300u64, 30u64, 99999u64, 300u64, false)))
+    assert(c.used_bytes == 900u64)
+
+    // Touch k1 at t=500 so k2 (t=200) becomes the least-recently-used entry
+    assert(cache_get(mut c, "k1", 500u64) == 0i64)
+
+    // Put k4 (350 bytes): free=100, deficit=250 -> must evict k2 (300 bytes)
+    assert(cache_put(mut c, sc_make_entry("k4", "c4", 350u64, 510u64, 99999u64, 510u64, false)))
+    assert(c.used_bytes == 950u64)
+    assert(c.evictions == 1u64)
+    assert(cache_get(mut c, "k2", 520u64) == -1i64)
+    assert(cache_get(mut c, "k1", 520u64) >= 0i64)
+    assert(cache_get(mut c, "k3", 520u64) >= 0i64)
+    assert(cache_get(mut c, "k4", 520u64) >= 0i64)
+
+    // Explicit LRU eviction call frees at least needed_bytes
+    let freed: u64 = cache_evict_lru(mut c, 320u64)
+    assert(freed >= 320u64)
+    assert(c.used_bytes <= 950u64 - freed)
+
+    // Explicit invalidation reclaims bytes cleanly and returns false when missing
+    let before_bytes: u64 = c.used_bytes
+    assert(cache_invalidate_key(mut c, "k4"))
+    assert(c.used_bytes == before_bytes - 350u64)
+    assert(!cache_invalidate_key(mut c, "k4"))
+    assert(!cache_invalidate_key(mut c, "nonexistent"))
+
+    // Key replacement: shrinking updates in-place, growing evicts only as needed
+    let u: ResponseCache = cache_new(1000u64)
+    assert(cache_put(mut u, sc_make_entry("a", "cid-a1", 400u64, 1u64, 9999u64, 10u64, false)))
+    assert(cache_put(mut u, sc_make_entry("b", "cid-b1", 500u64, 2u64, 9999u64, 20u64, false)))
+    assert(cache_put(mut u, sc_make_entry("a", "cid-a2", 250u64, 3u64, 9999u64, 30u64, false)))
+    assert(u.used_bytes == 750u64 && u.evictions == 0u64)
+    assert(cache_put(mut u, sc_make_entry("a", "cid-a3", 700u64, 4u64, 9999u64, 40u64, false)))
+    assert(u.used_bytes == 700u64 && u.evictions == 1u64)
+    assert(cache_find_by_cid(u, "cid-a3") >= 0i64 && cache_find_by_cid(u, "cid-b1") == -1i64)
+}
+
+// --- Cache: oversized entry rejection & used_bytes integrity ---
+
+test "cache cleanly rejects oversized entries without corrupting used_bytes" {
+    let c: ResponseCache = cache_new(512u64)
+    assert(cache_put(mut c, sc_make_entry("small", "c-sm", 200u64, 1u64, 1000u64, 1u64, false)))
+    assert(c.used_bytes == 200u64)
+
+    // Reject entry larger than max_bytes (both new key and existing key overwrite)
+    assert(!cache_put(mut c, sc_make_entry("huge", "c-bg", 513u64, 2u64, 1000u64, 2u64, false)))
+    assert(!cache_put(mut c, sc_make_entry("small", "c-bg2", 1024u64, 3u64, 1000u64, 3u64, false)))
+    assert(c.used_bytes == 200u64)
+    assert(c.evictions == 0u64)
+    assert(c.entries.len() == 1u64)
+    assert(cache_get(mut c, "small", 10u64) == 0i64)
+
+    // Zero-budget cache rejects all entries cleanly
+    let z: ResponseCache = cache_new(0u64)
+    assert(!cache_put(mut z, sc_make_entry("a", "c-a", 1u64, 1u64, 1000u64, 1u64, false)))
+    assert(!cache_put(mut z, sc_make_entry("empty", "c-e", 0u64, 1u64, 1000u64, 1u64, false)))
+    assert(z.used_bytes == 0u64 && z.entries.is_empty())
+}
+
+// --- Cache: hit-rate basis-point math ---
+
+test "cache_hit_rate_bps computes exact basis points and handles zero and extreme counts" {
+    let c: ResponseCache = cache_new(1024u64)
+    assert(cache_hit_rate_bps(c) == 0u32)
+
+    c.hits = 0u64
+    c.misses = 10u64
+    assert(cache_hit_rate_bps(c) == 0u32)
+
+    c.hits = 10u64
+    c.misses = 0u64
+    assert(cache_hit_rate_bps(c) == 10000u32)
+
+    c.hits = 1u64
+    c.misses = 1u64
+    assert(cache_hit_rate_bps(c) == 5000u32)
+
+    c.hits = 3u64
+    c.misses = 1u64
+    assert(cache_hit_rate_bps(c) == 7500u32)
+
+    c.hits = 1u64
+    c.misses = 2u64
+    assert(cache_hit_rate_bps(c) == 3333u32)
+
+    c.hits = 2u64
+    c.misses = 1u64
+    assert(cache_hit_rate_bps(c) == 6666u32)
+
+    // Overflow-safe extreme values
+    c.hits = std.u64.MAX
+    c.misses = std.u64.MAX
+    assert(cache_hit_rate_bps(c) == 5000u32)
+
+    c.hits = 1u64
+    c.misses = std.u64.MAX
+    assert(cache_hit_rate_bps(c) == 0u32)
+
+    c.hits = std.u64.MAX
+    c.misses = 1u64
+    assert(cache_hit_rate_bps(c) == 10000u32)
+}

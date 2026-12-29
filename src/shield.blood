@@ -1,0 +1,530 @@
+namespace browser_blood_core
+
+// Blazingly fast, zero-allocation Ad, Tracker & Fingerprinter Shield for CE Browser.
+//
+// Features:
+// - Native `ce://` routes are always fast-path allowed with zero overhead.
+// - Curated zero-alloc suffix matcher for major ad, tracker, analytics, and fingerprinter
+//   domains with strict domain-boundary and case-insensitive matching (so `notdoubleclick.net`
+//   is NEVER falsely blocked while `doubleclick.net` and `sub.doubleclick.net` ARE blocked).
+// - Third-party tracker/beacon/ad script path & subdomain heuristics.
+// - Tracking query parameter detection (`StripTrackingParams`) and lossless stripping
+//   (`strip_tracking_query`) preserving legitimate query parameters and `#fragment`s.
+
+@derive(Copy, Eq)
+pub enum ShieldDecision {
+    Allow
+    BlockTracker
+    BlockAd
+    StripTrackingParams
+}
+
+priv fn shield_ascii_lower_byte(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+/// Trim ASCII whitespace, strip optional `:port` (for non-IPv6 hosts), and strip
+/// trailing FQDN dots purely by index bounds with zero heap allocations.
+priv fn shield_host_bounds(host: str) -> (u64, u64) {
+    let start: u64 = 0u64
+    let end: u64 = host.len()
+    while start < end && host.byte(start) <= 32u8 {
+        start += 1u64
+    }
+    while end > start && host.byte(end - 1u64) <= 32u8 {
+        end -= 1u64
+    }
+    if start < end && host.byte(start) != 91u8 {
+        let k: u64 = start
+        while k < end {
+            if host.byte(k) == 58u8 {
+                end = k
+                break
+            }
+            k += 1u64
+        }
+    }
+    while end > start && host.byte(end - 1u64) == 46u8 {
+        end -= 1u64
+    }
+    (start, end)
+}
+
+/// Zero-alloc, case-insensitive, strict domain-boundary suffix check.
+/// `suffix` must be lowercase ASCII (e.g. `"doubleclick.net"`).
+/// Matches exact domain (`doubleclick.net`) or subdomain (`sub.doubleclick.net`),
+/// and rejects non-boundary matches (`notdoubleclick.net`).
+priv fn shield_matches_domain_suffix(host: str, start: u64, end: u64, suffix: str) -> bool {
+    let hlen: u64 = end - start
+    let slen: u64 = suffix.len()
+    if slen == 0u64 || hlen < slen {
+        return false
+    }
+    let offset: u64 = end - slen
+    if offset > start && host.byte(offset - 1u64) != 46u8 {
+        return false
+    }
+    if shield_ascii_lower_byte(host.byte(offset)) != suffix.byte(0u64) {
+        return false
+    }
+    let i: u64 = 1u64
+    while i < slen {
+        if shield_ascii_lower_byte(host.byte(offset + i)) != suffix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn shield_eq_ci_range(s: str, start: u64, end: u64, lower_lit: str) -> bool {
+    let n: u64 = end - start
+    if n != lower_lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if shield_ascii_lower_byte(s.byte(start + i)) != lower_lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn shield_has_label_prefix_3plus(host: str, start: u64, end: u64, lower_label: str) -> bool {
+    let llen: u64 = lower_label.len()
+    if end - start <= llen + 1u64 {
+        return false
+    }
+    if host.byte(start + llen) != 46u8 {
+        return false
+    }
+    // Require at least 2 dots (3+ labels like `ads.partner.example`) to avoid over-blocking 2-label sites.
+    let dots: u64 = 0u64
+    let k: u64 = start + llen
+    while k < end {
+        if host.byte(k) == 46u8 {
+            dots += 1u64
+            if dots >= 2u64 {
+                break
+            }
+        }
+        k += 1u64
+    }
+    if dots < 2u64 {
+        return false
+    }
+    shield_eq_ci_range(host, start, start + llen, lower_label)
+}
+
+priv fn shield_is_ad_domain_bounds(host: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    // O(1) TLD last-byte dispatch so non-matching TLDs (.ce, .se, .dev, .uk, ...) exit immediately.
+    let last: u8 = shield_ascii_lower_byte(host.byte(end - 1u64))
+    if last == 116u8 {
+        // `.net`
+        return shield_matches_domain_suffix(host, start, end, "doubleclick.net")
+            || shield_matches_domain_suffix(host, start, end, "criteo.net")
+            || shield_matches_domain_suffix(host, start, end, "openx.net")
+            || shield_matches_domain_suffix(host, start, end, "media.net")
+            || shield_matches_domain_suffix(host, start, end, "popads.net")
+    }
+    if last == 109u8 {
+        // `.com`
+        return shield_matches_domain_suffix(host, start, end, "googlesyndication.com")
+            || shield_matches_domain_suffix(host, start, end, "googleadservices.com")
+            || shield_matches_domain_suffix(host, start, end, "adservice.google.com")
+            || shield_matches_domain_suffix(host, start, end, "ads.twitter.com")
+            || shield_matches_domain_suffix(host, start, end, "ads.tiktok.com")
+            || shield_matches_domain_suffix(host, start, end, "ads.linkedin.com")
+            || shield_matches_domain_suffix(host, start, end, "taboola.com")
+            || shield_matches_domain_suffix(host, start, end, "outbrain.com")
+            || shield_matches_domain_suffix(host, start, end, "criteo.com")
+            || shield_matches_domain_suffix(host, start, end, "adnxs.com")
+            || shield_matches_domain_suffix(host, start, end, "amazon-adsystem.com")
+            || shield_matches_domain_suffix(host, start, end, "pubmatic.com")
+            || shield_matches_domain_suffix(host, start, end, "rubiconproject.com")
+            || shield_matches_domain_suffix(host, start, end, "casalemedia.com")
+            || shield_matches_domain_suffix(host, start, end, "advertising.com")
+            || shield_matches_domain_suffix(host, start, end, "moatads.com")
+            || shield_matches_domain_suffix(host, start, end, "adroll.com")
+            || shield_matches_domain_suffix(host, start, end, "mgid.com")
+            || shield_matches_domain_suffix(host, start, end, "revcontent.com")
+            || shield_matches_domain_suffix(host, start, end, "sharethrough.com")
+            || shield_matches_domain_suffix(host, start, end, "indexww.com")
+            || shield_matches_domain_suffix(host, start, end, "3lift.com")
+            || shield_matches_domain_suffix(host, start, end, "smartadserver.com")
+            || shield_matches_domain_suffix(host, start, end, "zedo.com")
+    }
+    if last == 103u8 {
+        // `.org`
+        return shield_matches_domain_suffix(host, start, end, "adsrvr.org")
+    }
+    false
+}
+
+priv fn shield_is_tracker_domain_bounds(host: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return false
+    }
+    let last: u8 = shield_ascii_lower_byte(host.byte(end - 1u64))
+    if last == 109u8 {
+        // `.com`
+        return shield_matches_domain_suffix(host, start, end, "google-analytics.com")
+            || shield_matches_domain_suffix(host, start, end, "googletagmanager.com")
+            || shield_matches_domain_suffix(host, start, end, "analytics.tiktok.com")
+            || shield_matches_domain_suffix(host, start, end, "hotjar.com")
+            || shield_matches_domain_suffix(host, start, end, "mixpanel.com")
+            || shield_matches_domain_suffix(host, start, end, "segment.com")
+            || shield_matches_domain_suffix(host, start, end, "scorecardresearch.com")
+            || shield_matches_domain_suffix(host, start, end, "quantserve.com")
+            || shield_matches_domain_suffix(host, start, end, "amplitude.com")
+            || shield_matches_domain_suffix(host, start, end, "heapanalytics.com")
+            || shield_matches_domain_suffix(host, start, end, "fullstory.com")
+            || shield_matches_domain_suffix(host, start, end, "mouseflow.com")
+            || shield_matches_domain_suffix(host, start, end, "crazyegg.com")
+            || shield_matches_domain_suffix(host, start, end, "newrelic.com")
+            || shield_matches_domain_suffix(host, start, end, "chartbeat.com")
+            || shield_matches_domain_suffix(host, start, end, "bluekai.com")
+            || shield_matches_domain_suffix(host, start, end, "exelator.com")
+            || shield_matches_domain_suffix(host, start, end, "tapad.com")
+            || shield_matches_domain_suffix(host, start, end, "appsflyer.com")
+            || shield_matches_domain_suffix(host, start, end, "adjust.com")
+            || shield_matches_domain_suffix(host, start, end, "fingerprintjs.com")
+            || shield_matches_domain_suffix(host, start, end, "sentry-cdn.com")
+            || shield_matches_domain_suffix(host, start, end, "bugsnag.com")
+            || shield_matches_domain_suffix(host, start, end, "pixel.wp.com")
+            || shield_matches_domain_suffix(host, start, end, "bat.bing.com")
+            || shield_matches_domain_suffix(host, start, end, "tr.snapchat.com")
+            || shield_matches_domain_suffix(host, start, end, "ct.pinterest.com")
+    }
+    if last == 116u8 {
+        // `.net` (`facebook.net` covers `connect.facebook.net` as well)
+        return shield_matches_domain_suffix(host, start, end, "facebook.net")
+            || shield_matches_domain_suffix(host, start, end, "connect.facebook.net")
+            || shield_matches_domain_suffix(host, start, end, "nr-data.net")
+            || shield_matches_domain_suffix(host, start, end, "chartbeat.net")
+            || shield_matches_domain_suffix(host, start, end, "omtrdc.net")
+            || shield_matches_domain_suffix(host, start, end, "demdex.net")
+            || shield_matches_domain_suffix(host, start, end, "krxd.net")
+    }
+    if last == 111u8 {
+        // `.io`
+        return shield_matches_domain_suffix(host, start, end, "segment.io")
+            || shield_matches_domain_suffix(host, start, end, "hotjar.io")
+            || shield_matches_domain_suffix(host, start, end, "branch.io")
+            || shield_matches_domain_suffix(host, start, end, "fpjs.io")
+    }
+    if last == 115u8 {
+        // `.ms`
+        return shield_matches_domain_suffix(host, start, end, "clarity.ms")
+    }
+    false
+}
+
+/// Returns `true` if `host` matches a curated ad-network domain (case-insensitive,
+/// strict domain-boundary suffix matching, zero heap allocations).
+pub fn is_ad_domain(host: str) -> bool {
+    let (start, end) = shield_host_bounds(host)
+    shield_is_ad_domain_bounds(host, start, end)
+}
+
+/// Returns `true` if `host` matches a curated tracker, analytics, telemetry, or
+/// fingerprinter domain (case-insensitive, strict domain-boundary suffix matching,
+/// zero heap allocations).
+pub fn is_tracker_domain(host: str) -> bool {
+    let (start, end) = shield_host_bounds(host)
+    shield_is_tracker_domain_bounds(host, start, end)
+}
+
+priv fn shield_path_only_end(path: str) -> u64 {
+    let n: u64 = path.len()
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = path.byte(i)
+        if b == 63u8 || b == 35u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+priv fn shield_ends_with_ci(s: str, end: u64, lower_suffix: str) -> bool {
+    let slen: u64 = lower_suffix.len()
+    if end < slen {
+        return false
+    }
+    let off: u64 = end - slen
+    let i: u64 = 0u64
+    while i < slen {
+        if shield_ascii_lower_byte(s.byte(off + i)) != lower_suffix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+/// Checks if `s[0..end]` contains `lower_seg` (which starts with `'/'`) on a path-segment
+/// boundary (either at `end` or immediately followed by `'/'`).
+priv fn shield_contains_path_seg_ci(s: str, end: u64, lower_seg: str) -> bool {
+    let slen: u64 = lower_seg.len()
+    if slen == 0u64 || end < slen {
+        return false
+    }
+    let limit: u64 = end - slen
+    let i: u64 = 0u64
+    while i <= limit {
+        if s.byte(i) == 47u8 {
+            let after: u64 = i + slen
+            let boundary_ok: bool = after == end || s.byte(after) == 47u8
+            if boundary_ok {
+                let matched: bool = true
+                let j: u64 = 1u64
+                while j < slen {
+                    if shield_ascii_lower_byte(s.byte(i + j)) != lower_seg.byte(j) {
+                        matched = false
+                        break
+                    }
+                    j += 1u64
+                }
+                if matched {
+                    return true
+                }
+            }
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn shield_is_third_party_ad_path(path: str, path_end: u64) -> bool {
+    if path_end == 0u64 {
+        return false
+    }
+    shield_ends_with_ci(path, path_end, "/ads.js")
+        || shield_ends_with_ci(path, path_end, "/adsbygoogle.js")
+        || shield_ends_with_ci(path, path_end, "/gpt.js")
+        || shield_ends_with_ci(path, path_end, "/prebid.js")
+        || shield_contains_path_seg_ci(path, path_end, "/pagead")
+        || shield_contains_path_seg_ci(path, path_end, "/adserver")
+}
+
+priv fn shield_is_third_party_tracker_path(path: str, path_end: u64) -> bool {
+    if path_end == 0u64 {
+        return false
+    }
+    shield_ends_with_ci(path, path_end, "/analytics.js")
+        || shield_ends_with_ci(path, path_end, "/gtag/js")
+        || shield_ends_with_ci(path, path_end, "/gtm.js")
+        || shield_ends_with_ci(path, path_end, "/ga.js")
+        || shield_ends_with_ci(path, path_end, "/fbevents.js")
+        || shield_ends_with_ci(path, path_end, "/tracker.js")
+        || shield_ends_with_ci(path, path_end, "/tracking.js")
+        || shield_ends_with_ci(path, path_end, "/beacon.js")
+        || shield_ends_with_ci(path, path_end, "/telemetry.js")
+        || shield_ends_with_ci(path, path_end, "/fingerprint.js")
+        || shield_ends_with_ci(path, path_end, "/fingerprint2.js")
+        || shield_ends_with_ci(path, path_end, "/fp.js")
+        || shield_ends_with_ci(path, path_end, "/fp.min.js")
+        || shield_ends_with_ci(path, path_end, "/pixel.js")
+        || shield_ends_with_ci(path, path_end, "/pixel.gif")
+        || shield_ends_with_ci(path, path_end, "/pixel.png")
+        || shield_ends_with_ci(path, path_end, "/1x1.gif")
+        || shield_ends_with_ci(path, path_end, "/__utm.gif")
+        || shield_contains_path_seg_ci(path, path_end, "/collect")
+        || shield_contains_path_seg_ci(path, path_end, "/beacon")
+        || shield_contains_path_seg_ci(path, path_end, "/telemetry")
+}
+
+priv fn shield_is_tracking_param_key(s: str, start: u64, end: u64) -> bool {
+    let klen: u64 = end - start
+    if klen < 4u64 {
+        return false
+    }
+    // `utm_*` prefix (case-insensitive)
+    if shield_ascii_lower_byte(s.byte(start)) == 117u8
+        && shield_ascii_lower_byte(s.byte(start + 1u64)) == 116u8
+        && shield_ascii_lower_byte(s.byte(start + 2u64)) == 109u8
+        && s.byte(start + 3u64) == 95u8
+    {
+        return true
+    }
+    if klen == 5u64 {
+        return shield_eq_ci_range(s, start, end, "gclid")
+            || shield_eq_ci_range(s, start, end, "yclid")
+    }
+    if klen == 6u64 {
+        return shield_eq_ci_range(s, start, end, "fbclid")
+            || shield_eq_ci_range(s, start, end, "mc_eid")
+            || shield_eq_ci_range(s, start, end, "igshid")
+    }
+    if klen == 7u64 {
+        return shield_eq_ci_range(s, start, end, "msclkid")
+    }
+    false
+}
+
+priv fn shield_find_query_bounds(s: str) -> (u64, u64) {
+    let n: u64 = s.len()
+    let hash_pos: u64 = n
+    let i: u64 = 0u64
+    while i < n {
+        if s.byte(i) == 35u8 {
+            hash_pos = i
+            break
+        }
+        i += 1u64
+    }
+    let q_pos: u64 = hash_pos
+    let j: u64 = 0u64
+    while j < hash_pos {
+        if s.byte(j) == 63u8 {
+            q_pos = j
+            break
+        }
+        j += 1u64
+    }
+    (q_pos, hash_pos)
+}
+
+priv fn shield_has_tracking_query_bounds(s: str, q_pos: u64, hash_pos: u64) -> bool {
+    if q_pos >= hash_pos {
+        return false
+    }
+    let pos: u64 = q_pos + 1u64
+    while pos < hash_pos {
+        let seg_end: u64 = pos
+        while seg_end < hash_pos && s.byte(seg_end) != 38u8 {
+            seg_end += 1u64
+        }
+        let eq_pos: u64 = pos
+        while eq_pos < seg_end && s.byte(eq_pos) != 61u8 {
+            eq_pos += 1u64
+        }
+        if shield_is_tracking_param_key(s, pos, eq_pos) {
+            return true
+        }
+        pos = seg_end + 1u64
+    }
+    false
+}
+
+/// Evaluate a network request through CE Browser's zero-allocation Ad, Tracker &
+/// Fingerprinter Shield.
+///
+/// Precedence:
+/// 1. Native `ce://` routes (`is_ce_native == true`) are always fast-path `.Allow`.
+/// 2. Known ad-network domains return `.BlockAd`; known tracker/telemetry/fingerprinter
+///    domains return `.BlockTracker`.
+/// 3. For third-party requests, ad/tracker subdomain prefixes and script/beacon paths are blocked.
+/// 4. Otherwise, if `path` carries tracking query parameters (`utm_*`, `fbclid`, `gclid`,
+///    `mc_eid`, `msclkid`, `igshid`, `yclid`), returns `.StripTrackingParams`.
+/// 5. All other requests return `.Allow`.
+pub fn check_request_shield(
+    host: str,
+    path: str,
+    is_third_party: bool,
+    is_ce_native: bool,
+) -> ShieldDecision {
+    if is_ce_native {
+        return .Allow
+    }
+    let (start, end) = shield_host_bounds(host)
+    if start < end {
+        if shield_is_ad_domain_bounds(host, start, end) {
+            return .BlockAd
+        }
+        if shield_is_tracker_domain_bounds(host, start, end) {
+            return .BlockTracker
+        }
+        if is_third_party {
+            if shield_has_label_prefix_3plus(host, start, end, "ads")
+                || shield_has_label_prefix_3plus(host, start, end, "adserver")
+                || shield_has_label_prefix_3plus(host, start, end, "adservice")
+            {
+                return .BlockAd
+            }
+            if shield_has_label_prefix_3plus(host, start, end, "analytics")
+                || shield_has_label_prefix_3plus(host, start, end, "telemetry")
+                || shield_has_label_prefix_3plus(host, start, end, "metrics")
+                || shield_has_label_prefix_3plus(host, start, end, "tracker")
+                || shield_has_label_prefix_3plus(host, start, end, "pixel")
+                || shield_has_label_prefix_3plus(host, start, end, "beacon")
+            {
+                return .BlockTracker
+            }
+        }
+    }
+    if is_third_party {
+        let path_end: u64 = shield_path_only_end(path)
+        if shield_is_third_party_ad_path(path, path_end) {
+            return .BlockAd
+        }
+        if shield_is_third_party_tracker_path(path, path_end) {
+            return .BlockTracker
+        }
+    }
+    let (q_pos, hash_pos) = shield_find_query_bounds(path)
+    if shield_has_tracking_query_bounds(path, q_pos, hash_pos) {
+        return .StripTrackingParams
+    }
+    .Allow
+}
+
+/// Strip known tracking query parameters (`utm_*`, `fbclid`, `gclid`, `mc_eid`,
+/// `msclkid`, `igshid`, `yclid`, case-insensitively) from `url` while preserving
+/// all legitimate query parameters (in original order) and `#fragment`s intact.
+pub fn strip_tracking_query(url: str) -> str {
+    let (q_pos, hash_pos) = shield_find_query_bounds(url)
+    if !shield_has_tracking_query_bounds(url, q_pos, hash_pos) {
+        return url.clone()
+    }
+    let n: u64 = url.len()
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    while i < q_pos {
+        out.push_byte(url.byte(i))
+        i += 1u64
+    }
+    let kept: u64 = 0u64
+    let pos: u64 = q_pos + 1u64
+    while pos < hash_pos {
+        let seg_end: u64 = pos
+        while seg_end < hash_pos && url.byte(seg_end) != 38u8 {
+            seg_end += 1u64
+        }
+        if seg_end > pos {
+            let eq_pos: u64 = pos
+            while eq_pos < seg_end && url.byte(eq_pos) != 61u8 {
+                eq_pos += 1u64
+            }
+            if !shield_is_tracking_param_key(url, pos, eq_pos) {
+                if kept == 0u64 {
+                    out.push_byte(63u8)
+                } else {
+                    out.push_byte(38u8)
+                }
+                let k: u64 = pos
+                while k < seg_end {
+                    out.push_byte(url.byte(k))
+                    k += 1u64
+                }
+                kept += 1u64
+            }
+        }
+        pos = seg_end + 1u64
+    }
+    let f: u64 = hash_pos
+    while f < n {
+        out.push_byte(url.byte(f))
+        f += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => url.clone()
+    }
+}

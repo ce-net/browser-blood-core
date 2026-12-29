@@ -31,3 +31,40 @@ pub fn bbc_pick_tabs_to_suspend(
 ) -> u32 {
     pick_tabs_to_suspend_into(tabs, active_tab_id, max_live, mut out_ids)
 }
+
+// Shield decision codes: 0 = Allow, 1 = BlockTracker, 2 = BlockAd, 3 = StripTrackingParams.
+// `flags`: bit 0 = is_third_party, bit 1 = is_ce_native.
+@export("bbc_shield_check")
+pub fn bbc_shield_check(host_utf8: [u8], path_utf8: [u8], flags: u8) -> u8 {
+    let host: str = std.text.from_utf8_slice(host_utf8) catch { std.Malformed { .. } => return 0u8 }
+    let path: str = std.text.from_utf8_slice(path_utf8) catch { std.Malformed { .. } => return 0u8 }
+    let is_third_party: bool = (flags & 1u8) != 0u8
+    let is_ce_native: bool = (flags & 2u8) != 0u8
+    let d: ShieldDecision = check_request_shield(host, path, is_third_party, is_ce_native)
+    match d {
+        ShieldDecision.Allow => 0u8,
+        ShieldDecision.BlockTracker => 1u8,
+        ShieldDecision.BlockAd => 2u8,
+        ShieldDecision.StripTrackingParams => 3u8,
+    }
+}
+
+@export("bbc_is_ad_or_tracker_domain")
+pub fn bbc_is_ad_or_tracker_domain(host_utf8: [u8]) -> u8 {
+    let host: str = std.text.from_utf8_slice(host_utf8) catch { std.Malformed { .. } => return 0u8 }
+    if is_ad_domain(host) || is_tracker_domain(host) { 1u8 } else { 0u8 }
+}
+
+@export("bbc_dom_node_count")
+pub fn bbc_dom_node_count(html_utf8: [u8]) -> u64 {
+    let html: str = std.text.from_utf8_slice(html_utf8) catch { std.Malformed { .. } => return 0u64 }
+    let arena: DomArena = parse_html(html)
+    dom_node_count(arena)
+}
+
+@export("bbc_css_rule_count")
+pub fn bbc_css_rule_count(css_utf8: [u8]) -> u64 {
+    let css: str = std.text.from_utf8_slice(css_utf8) catch { std.Malformed { .. } => return 0u64 }
+    let sheet: CssStylesheet = parse_css(css)
+    sheet.rules.len()
+}

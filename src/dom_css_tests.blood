@@ -1,0 +1,519 @@
+namespace browser_blood_core
+
+// Comprehensive unit tests for `dom.blood` (flat arena DOM + HTML5 tokenizer/tree builder)
+// and `css.blood` (CSS parser, specificity engine, cascade, and `compute_style`).
+
+// --- DOM: Valid HTML5 parsing, tree links, entities, and query APIs ---
+
+test "parse_html builds flat arena tree with valid parent/child/sibling links and queries" {
+    let html: str = """
+        <!DOCTYPE html>
+        <HTML lang="en">
+          <head>
+            <meta charset="utf-8">
+            <title>CE &amp; Blood Browser</title>
+          </head>
+          <body class="dark theme-obs">
+            <header id="top">
+              <h1 class="title">Hello &lt;World&gt; &#x2605;</h1>
+            </header>
+            <main>
+              <p class="lead">First <span>inner</span> end.</p>
+              <!-- hidden comment -->
+              <p>Second &#65;&#66;</p>
+            </main>
+          </body>
+        </html>
+    """
+    let arena: DomArena = parse_html(html)
+
+    // Root node 0 is always Document
+    assert(dom_node_count(arena) > 10u64)
+    assert(arena.nodes[0u64].id == 0u32)
+    assert(arena.nodes[0u64].kind is .Document)
+    assert(arena.nodes[0u64].parent == DOM_NONE)
+
+    // Tag lookup is ASCII case-insensitive
+    let html_nodes: Vec<u32> = dom_find_by_tag(arena, "HTML")
+    assert(html_nodes.len() == 1u64)
+    assert(dom_get_attr(arena, html_nodes[0u64], "LANG") == .Some("en"))
+
+    let p_nodes: Vec<u32> = dom_find_by_tag(arena, "p")
+    assert(p_nodes.len() == 2u64)
+    assert(dom_has_class(arena, p_nodes[0u64], "lead"))
+    assert(!dom_has_class(arena, p_nodes[0u64], "lea"))
+    assert(!dom_has_class(arena, p_nodes[0u64], ""))
+    assert(!dom_has_class(arena, p_nodes[0u64], "lead extra"))
+    assert(dom_text_content(arena, p_nodes[0u64]) == "First inner end.")
+    assert(dom_text_content(arena, p_nodes[1u64]) == "Second AB")
+
+    // ID lookup & entity decoding
+    let .Some(top_id) = dom_find_by_id(arena, "top") else {
+        assert(false)
+        return
+    }
+    assert(arena.nodes[top_id.to_u64()].tag == "header")
+    assert(dom_find_by_id(arena, "does-not-exist") == .None)
+
+    let h1s: Vec<u32> = dom_find_by_tag(arena, "h1")
+    assert(h1s.len() == 1u64)
+    assert(arena.nodes[h1s[0u64].to_u64()].parent == top_id)
+    assert(dom_text_content(arena, h1s[0u64]) == "Hello <World> ★")
+
+    // Comments are stored as `.Comment` nodes and excluded from element `dom_text_content`
+    let mains: Vec<u32> = dom_find_by_tag(arena, "main")
+    assert(mains.len() == 1u64)
+    let main_text: str = dom_text_content(arena, mains[0u64])
+    assert(main_text.contains("First inner end."))
+    assert(main_text.contains("Second AB"))
+    assert(!main_text.contains("hidden comment"))
+
+    // Verify comment node itself exists and returns its text when queried directly
+    let main_kids: Vec<u32> = dom_children(arena, mains[0u64])
+    let found_comment: bool = false
+    let i: u64 = 0u64
+    while i < main_kids.len() {
+        let kid: u32 = main_kids[i]
+        assert(arena.nodes[kid.to_u64()].parent == mains[0u64])
+        if arena.nodes[kid.to_u64()].kind is .Comment {
+            found_comment = true
+            assert(dom_text_content(arena, kid) == " hidden comment ")
+        }
+        i += 1u64
+    }
+    assert(found_comment)
+
+    // Title decoded `&amp;`
+    let titles: Vec<u32> = dom_find_by_tag(arena, "title")
+    assert(titles.len() == 1u64)
+    assert(dom_text_content(arena, titles[0u64]) == "CE & Blood Browser")
+}
+
+// --- DOM: Void elements & self-closing tags ---
+
+test "parse_html handles all 14 HTML5 void elements and self-closing tags without swallowing siblings" {
+    let html: str = "<div id=\"root\"><meta name=v><link rel=s><base href=/><br><hr><img src=\"a.png\"><input type=\"text\"><area><col><embed><param><source><track><wbr><span class=\"self\" /><p id=\"tail\">ok</p></div>"
+    let arena: DomArena = parse_html(html)
+
+    let .Some(root_id) = dom_find_by_id(arena, "root") else {
+        assert(false)
+        return
+    }
+    let .Some(tail_id) = dom_find_by_id(arena, "tail") else {
+        assert(false)
+        return
+    }
+    // `<p id="tail">` must be a direct child of `<div id="root">`, NOT nested inside any void/self-closing tag
+    assert(arena.nodes[tail_id.to_u64()].parent == root_id)
+    assert(dom_text_content(arena, tail_id) == "ok")
+
+    let kids: Vec<u32> = dom_children(arena, root_id)
+    // 14 void elements + 1 self-closing span + 1 p = 16 direct children
+    assert(kids.len() == 16u64)
+    assert(dom_is_void_tag("br"))
+    assert(dom_is_void_tag("img"))
+    assert(dom_is_void_tag("wbr"))
+    assert(!dom_is_void_tag("div"))
+}
+
+// --- DOM: Attributes (double, single, unquoted, boolean, entities, first-wins) ---
+
+test "parse_html parses double-quoted, single-quoted, unquoted, and boolean attributes" {
+    let html: str = "<input id=\"u1\" name = 'user' tabindex=3 title=\"a > b &amp; c\" disabled checked id=\"dup\">"
+    let arena: DomArena = parse_html(html)
+    let inputs: Vec<u32> = dom_find_by_tag(arena, "input")
+    assert(inputs.len() == 1u64)
+    let id: u32 = inputs[0u64]
+
+    assert(dom_get_attr(arena, id, "id") == .Some("u1"))
+    assert(dom_get_attr(arena, id, "name") == .Some("user"))
+    assert(dom_get_attr(arena, id, "tabindex") == .Some("3"))
+    assert(dom_get_attr(arena, id, "title") == .Some("a > b & c"))
+    assert(dom_get_attr(arena, id, "disabled") == .Some(""))
+    assert(dom_get_attr(arena, id, "checked") == .Some(""))
+    assert(dom_get_attr(arena, id, "missing") == .None)
+    // Out-of-bounds node IDs fail closed safely
+    assert(dom_get_attr(arena, DOM_NONE, "id") == .None)
+    assert(dom_get_attr(arena, 9999u32, "id") == .None)
+}
+
+// --- DOM: Rawtext <script> / <style>, comments, and malformed/unclosed HTML ---
+
+test "parse_html treats script and style as rawtext and recovers safely from malformed HTML" {
+    let html: str = "<style>.a > .b { color: red; } /* <div>not html</div> */</style><script>if (x < 3 && y > 1) { let s = \"<span>nope</span>\"; }</script><div id=\"live\">1 < 2 &amp; 3</div>"
+    let arena: DomArena = parse_html(html)
+
+    // No fake `div` or `span` created from inside `<style>` or `<script>`
+    assert(dom_find_by_tag(arena, "span").is_empty())
+    let divs: Vec<u32> = dom_find_by_tag(arena, "div")
+    assert(divs.len() == 1u64)
+    assert(dom_get_attr(arena, divs[0u64], "id") == .Some("live"))
+    assert(dom_text_content(arena, divs[0u64]) == "1 < 2 & 3")
+
+    let scripts: Vec<u32> = dom_find_by_tag(arena, "script")
+    assert(scripts.len() == 1u64)
+    assert(dom_text_content(arena, scripts[0u64]).contains("<span>nope</span>"))
+
+    let styles: Vec<u32> = dom_find_by_tag(arena, "style")
+    assert(styles.len() == 1u64)
+    assert(dom_text_content(arena, styles[0u64]).contains(".a > .b"))
+
+    // Malformed, truncated, stray close tags, unclosed quotes, abrupt comments: zero panics
+    let nasty: str = "</span></bogus><!--><!---><div id=\"a\"><p>unclosed<div><span === k=1>hi</div><p id=\"ok\">alive</p><!-- unclosed comment"
+    let bad_arena: DomArena = parse_html(nasty)
+    let .Some(ok_id) = dom_find_by_id(bad_arena, "ok") else {
+        assert(false)
+        return
+    }
+    assert(dom_text_content(bad_arena, ok_id) == "alive")
+
+    // Truncated EOF edge cases
+    let trunc1: DomArena = parse_html("<div id=\"unclosed")
+    assert(dom_node_count(trunc1) >= 1u64)
+    let trunc2: DomArena = parse_html("<script>var x = 1")
+    assert(dom_find_by_tag(trunc2, "script").len() == 1u64)
+    let trunc3: DomArena = parse_html("<<<<>>>></></123><")
+    assert(dom_text_content(trunc3, 0u32).contains("<"))
+}
+
+// --- DOM: Deep-nesting safety guard ---
+
+test "parse_html enforces max depth guard on adversarial deep nesting without overflow" {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(6000u64)
+    let i: u64 = 0u64
+    while i < 400u64 {
+        b.push_str("<div>")
+        i += 1u64
+    }
+    b.push_str("deep-payload")
+    let j: u64 = 0u64
+    while j < 400u64 {
+        b.push_str("</div>")
+        j += 1u64
+    }
+    b.push_str("<p id=\"after\">recovered</p>")
+    let html: str = b.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+
+    let arena: DomArena = parse_html(html)
+    assert(dom_find_by_tag(arena, "div").len() == 400u64)
+    assert(dom_max_depth(arena) <= DOM_MAX_DEPTH.to_u32())
+    assert(dom_text_content(arena, 0u32) == "deep-payloadrecovered")
+
+    // Closing tags unwound cleanly so `<p id="after">` attaches directly under Document (0)
+    let .Some(after_id) = dom_find_by_id(arena, "after") else {
+        assert(false)
+        return
+    }
+    assert(arena.nodes[after_id.to_u64()].parent == 0u32)
+
+    // Unclosed 500-deep nesting also stays bounded at <= DOM_MAX_DEPTH
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(3000u64)
+    let k: u64 = 0u64
+    while k < 500u64 {
+        b2.push_str("<div>")
+        k += 1u64
+    }
+    b2.push_str("leaf")
+    let html2: str = b2.to_str() catch {
+        std.Malformed { .. } => {
+            assert(false)
+            ""
+        }
+    }
+    let arena2: DomArena = parse_html(html2)
+    assert(dom_max_depth(arena2) <= DOM_MAX_DEPTH.to_u32())
+    assert(dom_text_content(arena2, 0u32) == "leaf")
+}
+
+// --- CSS: Parser, comment stripping, multi-selectors, !important, malformed CSS ---
+
+test "parse_css strips comments, handles selector lists, !important, @-rules, and malformed CSS" {
+    let css: str = """
+        /* leading comment */
+        @charset "utf-8";
+        @media screen and (max-width: 600px) {
+            .ignored { width: 10px; }
+        }
+        h1, .hero > .title, #main /* inline comment */ p {
+            color: #f0a !important;
+            background-color: rgb(16, 32, 48);
+            /* comment inside block */
+            font-size: 24px;
+            margin: 10px 20px;
+        }
+        .malformed {
+            broken-no-colon;
+            :missing-prop;
+            empty-val:;
+            padding: 8px ! IMPORTANT;
+            width: 999999999999999px
+        }
+        /* unclosed comment at EOF
+    """
+    let sheet: CssStylesheet = parse_css(css)
+    assert(sheet.rules.len() == 2u64)
+
+    // Rule 0: 3 comma-separated selectors, 4 declarations
+    assert(sheet.rules[0u64].selectors.len() == 3u64)
+    assert(sheet.rules[0u64].declarations.len() == 4u64)
+    assert(sheet.rules[0u64].declarations[0u64].prop == "color")
+    assert(sheet.rules[0u64].declarations[0u64].value == "#f0a")
+    assert(sheet.rules[0u64].declarations[0u64].important)
+    assert(!sheet.rules[0u64].declarations[1u64].important)
+
+    // Rule 1: malformed entries skipped cleanly, valid ones kept
+    assert(sheet.rules[1u64].declarations.len() == 2u64)
+    assert(sheet.rules[1u64].declarations[0u64].prop == "padding")
+    assert(sheet.rules[1u64].declarations[0u64].value == "8px")
+    assert(sheet.rules[1u64].declarations[0u64].important)
+
+    // Truncated / garbage CSS must never panic
+    let garbage: CssStylesheet = parse_css("}}} ;;; div { width: 42px; color: red")
+    assert(garbage.rules.len() == 1u64)
+    assert(garbage.rules[0u64].declarations.len() == 2u64)
+    let empty_sheet: CssStylesheet = parse_css("   /* only comment */  div {}  ")
+    assert(empty_sheet.rules.is_empty())
+}
+
+// --- CSS: Selector specificity ---
+
+test "selector_specificity ranks universal, tag, class, id, compound, and descendant selectors" {
+    assert(selector_specificity("*") == (0u32, 0u32, 0u32))
+    assert(selector_specificity("div") == (0u32, 0u32, 1u32))
+    assert(selector_specificity("ul li a") == (0u32, 0u32, 3u32))
+    assert(selector_specificity(".card") == (0u32, 1u32, 0u32))
+    assert(selector_specificity("div.card.active") == (0u32, 2u32, 1u32))
+    assert(selector_specificity("#hero") == (1u32, 0u32, 0u32))
+    assert(selector_specificity("#nav ul.menu > li.active a") == (1u32, 2u32, 3u32))
+    assert(selector_specificity("#a#b .c.d[type=\"text\"]:hover::before") == (2u32, 4u32, 1u32))
+    assert(selector_specificity("/* c */ #hdr .btn span") == (1u32, 1u32, 1u32))
+}
+
+// --- CSS: Cascade specificity, source order, !important, and inline style overrides ---
+
+test "compute_style enforces specificity, cascade order, !important, and inline style precedence" {
+    let html: str = """
+        <div id="hero" class="box primary" style="color: #00ff00; width: 300px; padding-left: 12px !important;">
+          Hello
+        </div>
+    """
+    let css: str = """
+        * { width: 10px; height: 20px; }
+        div { color: #111111; width: 100px; height: 40px; }
+        .box { color: #222222; height: 60px; }
+        .box.primary { height: 80px; }
+        #hero { color: #333333; width: 200px; height: 90px; background: #123456; }
+        /* Equal specificity later rule wins */
+        #hero { height: 120px; }
+        /* Stylesheet !important beats normal inline style */
+        div { width: 500px !important; padding-left: 99px !important; }
+        /* Higher-specificity stylesheet !important still loses to inline !important */
+        #hero.box.primary { padding-left: 77px !important; }
+        /* Shorthand vs longhand with !important */
+        .box { margin-left: 33px !important; }
+        #hero { margin: 10px 20px; }
+    """
+    let arena: DomArena = parse_html(html)
+    let sheet: CssStylesheet = parse_css(css)
+    let .Some(hero_id) = dom_find_by_id(arena, "hero") else {
+        assert(false)
+        return
+    }
+    let st: ComputedStyle = compute_style(arena, hero_id, sheet)
+
+    // Inline normal `color: #00ff00` beats `#hero { color: #333333 }`
+    assert(st.color == "#00ff00")
+    // Stylesheet `div { width: 500px !important }` beats normal inline `width: 300px`
+    assert(st.width_px == 500i32)
+    // Equal-specificity later `#hero { height: 120px }` beats `#hero { height: 90px }`
+    assert(st.height_px == 120i32)
+    // Inline `!important` `padding-left: 12px !important` beats `#hero.box.primary { padding-left: 77px !important }`
+    assert(st.padding_left_px == 12i32)
+    // `#hero { margin: 10px 20px }` sets top/bottom=10, right=20, but `.box { margin-left: 33px !important }` protects left!
+    assert(st.margin_top_px == 10i32)
+    assert(st.margin_right_px == 20i32)
+    assert(st.margin_bottom_px == 10i32)
+    assert(st.margin_left_px == 33i32)
+    // Background color normalized hex
+    assert(st.bg == "#123456")
+}
+
+// --- End-to-end: parse_html + embedded <style> + parse_css + compute_style ---
+
+test "end-to-end parse_html + parse_css + compute_style with descendants, flex, inheritance, and UA defaults" {
+    let page: str = """
+        <!DOCTYPE html>
+        <html>
+          <head>
+            <style>
+              body { color: #223344; font-size: 18px; background-color: white; }
+              nav { display: flex; flex-direction: column; padding: 8px 16px 12px 24px; }
+              nav > ul li.active { color: #f0a; background: rgb(10, 20, 30) no-repeat; width: 240px; }
+              .hidden { display: none; }
+              .badge { font-size: 2rem; margin: -4px; }
+            </style>
+          </head>
+          <body>
+            <nav id="sidebar">
+              <ul>
+                <li id="item1" class="active"><span id="lbl" class="badge">Home</span></li>
+                <li id="item2">About</li>
+              </ul>
+            </nav>
+            <div id="secret" class="hidden">Secret</div>
+          </body>
+        </html>
+    """
+    let arena: DomArena = parse_html(page)
+    let style_nodes: Vec<u32> = dom_find_by_tag(arena, "style")
+    assert(style_nodes.len() == 1u64)
+    let css_text: str = dom_text_content(arena, style_nodes[0u64])
+    let sheet: CssStylesheet = parse_css(css_text)
+
+    // `<style>` itself has UA default `display: none`
+    let style_el_cs: ComputedStyle = compute_style(arena, style_nodes[0u64], sheet)
+    assert(style_el_cs.display == .None)
+
+    // `<nav id="sidebar">`: flex column, 4-value padding, inherited color/font-size from `body`
+    let .Some(nav_id) = dom_find_by_id(arena, "sidebar") else {
+        assert(false)
+        return
+    }
+    let nav_cs: ComputedStyle = compute_style(arena, nav_id, sheet)
+    assert(nav_cs.display == .Flex)
+    assert(nav_cs.flex_direction == .Column)
+    assert(nav_cs.padding_top_px == 8i32)
+    assert(nav_cs.padding_right_px == 16i32)
+    assert(nav_cs.padding_bottom_px == 12i32)
+    assert(nav_cs.padding_left_px == 24i32)
+    assert(nav_cs.color == "#223344")
+    assert(nav_cs.font_size_px == 18u32)
+
+    // `<li id="item1" class="active">` matches `nav > ul li.active`
+    let .Some(item1_id) = dom_find_by_id(arena, "item1") else {
+        assert(false)
+        return
+    }
+    let item1_cs: ComputedStyle = compute_style(arena, item1_id, sheet)
+    assert(item1_cs.display == .Block)
+    assert(item1_cs.color == "#ff00aa")
+    assert(item1_cs.bg == "#0a141e")
+    assert(item1_cs.width_px == 240i32)
+    assert(item1_cs.height_px == -1i32)
+
+    // `<li id="item2">` does NOT match `.active`, inherits `body` color `#223344`
+    let .Some(item2_id) = dom_find_by_id(arena, "item2") else {
+        assert(false)
+        return
+    }
+    let item2_cs: ComputedStyle = compute_style(arena, item2_id, sheet)
+    assert(item2_cs.color == "#223344")
+    assert(item2_cs.bg == "#00000000")
+    assert(item2_cs.width_px == -1i32)
+
+    // `<span id="lbl" class="badge">`: UA default inline, inherits `#ff00aa` from `item1`, `2rem` = 32px, negative margin
+    let .Some(lbl_id) = dom_find_by_id(arena, "lbl") else {
+        assert(false)
+        return
+    }
+    let lbl_cs: ComputedStyle = compute_style(arena, lbl_id, sheet)
+    assert(lbl_cs.display == .Inline)
+    assert(lbl_cs.color == "#ff00aa")
+    assert(lbl_cs.font_size_px == 32u32)
+    assert(lbl_cs.margin_top_px == -4i32)
+    assert(lbl_cs.margin_left_px == -4i32)
+
+    // `<div id="secret" class="hidden">` -> `display: none`
+    let .Some(secret_id) = dom_find_by_id(arena, "secret") else {
+        assert(false)
+        return
+    }
+    let secret_cs: ComputedStyle = compute_style(arena, secret_id, sheet)
+    assert(secret_cs.display == .None)
+}
+
+// --- Additional edge cases: UTF-8, rawtext false-close, invalid entities ---
+
+test "parse_html preserves multibyte UTF-8, rawtext false-close tags, and rejects invalid numeric entities" {
+    let html: str = "<SCRIPT>const s = \"</scripted>\";</SCRIPT><p id=\"i18n\" data-city=\"Göteborg 🚀\" title=\"日本語\">Hej åäö &#0; &#xD800; &#99999999999; &unknown;</p>"
+    let arena: DomArena = parse_html(html)
+
+    let scripts: Vec<u32> = dom_find_by_tag(arena, "script")
+    assert(scripts.len() == 1u64)
+    assert(dom_text_content(arena, scripts[0u64]) == "const s = \"</scripted>\";")
+
+    let .Some(p_id) = dom_find_by_id(arena, "i18n") else {
+        assert(false)
+        return
+    }
+    assert(dom_get_attr(arena, p_id, "data-city") == .Some("Göteborg 🚀"))
+    assert(dom_get_attr(arena, p_id, "title") == .Some("日本語"))
+    assert(dom_text_content(arena, p_id) == "Hej åäö &#0; &#xD800; &#99999999999; &unknown;")
+}
+
+// --- Additional edge cases: direct-child vs descendant, multi-selector max specificity, invalid selectors ---
+
+test "css_selector_matches distinguishes direct child from descendant and picks max selector specificity" {
+    let html: str = "<div id=\"outer\"><section><p id=\"leaf\" class=\"a b\">txt</p></section></div>"
+    let css: str = """
+        /* Direct child must NOT match grandchild */
+        div > p { color: #ff0000; }
+        /* Descendant MUST match grandchild */
+        div p.b.a { color: #00aa00; }
+        /* Multi-selector rule: `#leaf` specificity (1,0,0) must beat `.a.b` (0,2,0) */
+        span, #leaf { background-color: #111111; }
+        .a.b { background-color: #999999; }
+        /* Unsupported/malformed selectors must NOT falsely match */
+        p:hover, > p, p > { width: 777px; }
+    """
+    let arena: DomArena = parse_html(html)
+    let sheet: CssStylesheet = parse_css(css)
+    let .Some(leaf_id) = dom_find_by_id(arena, "leaf") else {
+        assert(false)
+        return
+    }
+    let cs: ComputedStyle = compute_style(arena, leaf_id, sheet)
+    assert(cs.color == "#00aa00")
+    assert(cs.bg == "#111111")
+    assert(cs.width_px == -1i32)
+
+    // Universal selector matches Element, never Document
+    let star_sheet: CssStylesheet = parse_css("* { padding: 5px; }")
+    assert(star_sheet.rules.len() == 1u64)
+    assert(css_selector_matches(arena, leaf_id, star_sheet.rules[0u64].selectors[0u64]))
+    assert(!css_selector_matches(arena, 0u32, star_sheet.rules[0u64].selectors[0u64]))
+}
+
+// --- Additional edge cases: box shorthands (1/2/3/4), auto reset, flex directions, quoted comments ---
+
+test "compute_style handles 3-value box shorthands, width auto reset, flex reverse, and quoted comments" {
+    let html: str = "<div id=\"card\">body</div>"
+    let css: str = """
+        div { width: 200px; display: flex; flex-direction: row-reverse; margin: 4px 8px 12px; }
+        #card { content: "/* keep */"; width: auto; flex-direction: column-reverse; color: navy; padding: 3px 6px 9px; }
+    """
+    let arena: DomArena = parse_html(html)
+    let sheet: CssStylesheet = parse_css(css)
+    let .Some(card_id) = dom_find_by_id(arena, "card") else {
+        assert(false)
+        return
+    }
+    let cs: ComputedStyle = compute_style(arena, card_id, sheet)
+    assert(cs.display == .Flex)
+    assert(cs.flex_direction == .ColumnReverse)
+    assert(cs.width_px == -1i32)
+    assert(cs.color == "#000080")
+    assert(cs.margin_top_px == 4i32)
+    assert(cs.margin_right_px == 8i32)
+    assert(cs.margin_bottom_px == 12i32)
+    assert(cs.margin_left_px == 8i32)
+    assert(cs.padding_top_px == 3i32)
+    assert(cs.padding_right_px == 6i32)
+    assert(cs.padding_bottom_px == 9i32)
+    assert(cs.padding_left_px == 6i32)
+}

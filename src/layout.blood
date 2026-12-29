@@ -1,0 +1,647 @@
+namespace browser_blood_core
+
+// Deterministic Block + Flexbox Box-Model Layout Engine for Pure Blood browser core.
+// Completely self-contained so it can be driven by any DOM + CSS tree without
+// depending on sibling parser modules.
+
+@repr(C)
+@derive(Copy)
+pub struct Rect {
+    pub x: f64
+    pub y: f64
+    pub w: f64
+    pub h: f64
+}
+
+pub fn Rect.zero() -> Rect {
+    Rect { x: 0.0, y: 0.0, w: 0.0, h: 0.0 }
+}
+
+pub fn Rect.new(x: f64, y: f64, w: f64, h: f64) -> Rect {
+    Rect { x, y, w, h }
+}
+
+pub fn Rect.right(r: Rect) -> f64 {
+    r.x + r.w
+}
+
+pub fn Rect.bottom(r: Rect) -> f64 {
+    r.y + r.h
+}
+
+pub fn Rect.is_empty(r: Rect) -> bool {
+    r.w.is_nan() || r.h.is_nan() || r.x.is_nan() || r.y.is_nan() || r.w <= 0.0 || r.h <= 0.0
+}
+
+/// Half-open 2D point containment `[x, x + w) x [y, y + h)`.
+pub fn Rect.contains_point(r: Rect, px: f64, py: f64) -> bool {
+    if r.is_empty() || px.is_nan() || py.is_nan() {
+        return false
+    }
+    px >= r.x && px < r.x + r.w && py >= r.y && py < r.y + r.h
+}
+
+/// Half-open 2D rectangle intersection test.
+pub fn Rect.intersects(a: Rect, b: Rect) -> bool {
+    if a.is_empty() || b.is_empty() {
+        return false
+    }
+    a.x < b.x + b.w && a.x + a.w > b.x && a.y < b.y + b.h && a.y + a.h > b.y
+}
+
+@repr(C)
+@derive(Copy)
+pub struct Edges {
+    pub top: f64
+    pub right: f64
+    pub bottom: f64
+    pub left: f64
+}
+
+pub fn Edges.zero() -> Edges {
+    Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+}
+
+pub fn Edges.all(v: f64) -> Edges {
+    Edges { top: v, right: v, bottom: v, left: v }
+}
+
+pub fn Edges.symmetric(vertical: f64, horizontal: f64) -> Edges {
+    Edges { top: vertical, right: horizontal, bottom: vertical, left: horizontal }
+}
+
+pub fn Edges.horizontal(e: Edges) -> f64 {
+    e.left + e.right
+}
+
+pub fn Edges.vertical(e: Edges) -> f64 {
+    e.top + e.bottom
+}
+
+@derive(Copy, Eq)
+pub enum DisplayMode {
+    Block
+    FlexRow
+    FlexCol
+    None
+}
+
+@derive(Copy, Eq)
+pub enum FlexDir {
+    Row
+    Column
+}
+
+pub struct BoxStyle {
+    pub display: DisplayMode
+    pub flex_dir: FlexDir
+    pub width_px: f64
+    pub height_px: f64
+    pub flex_grow: f64
+    pub gap_px: f64
+    pub margin: Edges
+    pub padding: Edges
+    pub border: Edges
+}
+
+pub fn BoxStyle.default() -> BoxStyle {
+    BoxStyle {
+        display: .Block
+        flex_dir: .Row
+        width_px: 0.0
+        height_px: 0.0
+        flex_grow: 0.0
+        gap_px: 0.0
+        margin: Edges.zero()
+        padding: Edges.zero()
+        border: Edges.zero()
+    }
+}
+
+pub struct LayoutInput {
+    pub id: u32
+    pub parent: i64
+    pub style: BoxStyle
+    pub intrinsic_h: f64
+}
+
+pub struct LayoutNodeInput {
+    pub id: u32
+    pub parent: i64 = -1i64
+    pub display: DisplayMode = .Block
+    pub width_px: f64 = 0.0
+    pub height_px: f64 = 0.0
+    pub flex_grow: f64 = 0.0
+    pub margin: Edges = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+    pub padding: Edges = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+    pub border: Edges = Edges { top: 0.0, right: 0.0, bottom: 0.0, left: 0.0 }
+    pub intrinsic_h: f64 = 0.0
+    pub gap_px: f64 = 0.0
+}
+
+pub fn LayoutInput.to_node_input(inp: LayoutInput) -> LayoutNodeInput {
+    let resolved_display: DisplayMode = match inp.style.display {
+        .None => .None
+        .Block => .Block
+        .FlexRow => if inp.style.flex_dir is .Column { .FlexCol } else { .FlexRow }
+        .FlexCol => if inp.style.flex_dir is .Row { .FlexRow } else { .FlexCol }
+    }
+    LayoutNodeInput {
+        id: inp.id
+        parent: inp.parent
+        display: resolved_display
+        width_px: inp.style.width_px
+        height_px: inp.style.height_px
+        flex_grow: inp.style.flex_grow
+        margin: inp.style.margin
+        padding: inp.style.padding
+        border: inp.style.border
+        intrinsic_h: inp.intrinsic_h
+        gap_px: inp.style.gap_px
+    }
+}
+
+@repr(C)
+pub struct LayoutBox {
+    pub node_id: u32
+    pub content: Rect
+    pub padding_box: Rect
+    pub border_box: Rect
+    pub margin_box: Rect
+}
+
+priv fn layout_nonneg(v: f64) -> f64 {
+    if v.is_nan() || v.is_infinite() || v < 0.0 {
+        0.0
+    } else {
+        v
+    }
+}
+
+priv fn layout_finite(v: f64) -> f64 {
+    if v.is_nan() || v.is_infinite() {
+        0.0
+    } else {
+        v
+    }
+}
+
+priv fn layout_clean_nonneg_edges(e: Edges) -> Edges {
+    Edges {
+        top: layout_nonneg(e.top)
+        right: layout_nonneg(e.right)
+        bottom: layout_nonneg(e.bottom)
+        left: layout_nonneg(e.left)
+    }
+}
+
+priv fn layout_clean_margin_edges(e: Edges) -> Edges {
+    Edges {
+        top: layout_finite(e.top)
+        right: layout_finite(e.right)
+        bottom: layout_finite(e.bottom)
+        left: layout_finite(e.left)
+    }
+}
+
+priv fn layout_horiz_chrome(node: LayoutNodeInput) -> f64 {
+    let m: Edges = layout_clean_margin_edges(node.margin)
+    let b: Edges = layout_clean_nonneg_edges(node.border)
+    let p: Edges = layout_clean_nonneg_edges(node.padding)
+    m.horizontal() + b.horizontal() + p.horizontal()
+}
+
+priv fn layout_vert_chrome(node: LayoutNodeInput) -> f64 {
+    let m: Edges = layout_clean_margin_edges(node.margin)
+    let b: Edges = layout_clean_nonneg_edges(node.border)
+    let p: Edges = layout_clean_nonneg_edges(node.padding)
+    m.vertical() + b.vertical() + p.vertical()
+}
+
+/// Construct concentric margin / border / padding / content rects from the
+/// outer margin-box origin `(mx, my)` and content size `(cw, ch)`.
+priv fn layout_build_box(node: LayoutNodeInput, mx: f64, my: f64, cw_in: f64, ch_in: f64) -> LayoutBox {
+    let m: Edges = layout_clean_margin_edges(node.margin)
+    let b: Edges = layout_clean_nonneg_edges(node.border)
+    let p: Edges = layout_clean_nonneg_edges(node.padding)
+    let cw: f64 = layout_nonneg(cw_in)
+    let ch: f64 = layout_nonneg(ch_in)
+
+    let bx: f64 = mx + m.left
+    let by: f64 = my + m.top
+    let px: f64 = bx + b.left
+    let py: f64 = by + b.top
+    let cx: f64 = px + p.left
+    let cy: f64 = py + p.top
+
+    let pw: f64 = cw + p.left + p.right
+    let ph: f64 = ch + p.top + p.bottom
+    let bw: f64 = pw + b.left + b.right
+    let bh: f64 = ph + b.top + b.bottom
+    let mw: f64 = layout_nonneg(bw + m.left + m.right)
+    let mh: f64 = layout_nonneg(bh + m.top + m.bottom)
+
+    LayoutBox {
+        node_id: node.id
+        content: Rect { x: cx, y: cy, w: cw, h: ch }
+        padding_box: Rect { x: px, y: py, w: pw, h: ph }
+        border_box: Rect { x: bx, y: by, w: bw, h: bh }
+        margin_box: Rect { x: mx, y: my, w: mw, h: mh }
+    }
+}
+
+priv fn layout_collect_visible_children(nodes: [LayoutNodeInput], parent_id: i64) -> Vec<u64> {
+    let children: Vec<u64> = []
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].parent == parent_id && !(nodes[i].display is .None) {
+            children.push(i)
+        }
+        i += 1u64
+    }
+    children
+}
+
+priv fn layout_measure_natural_h(
+    nodes: [LayoutNodeInput],
+    idx: u64,
+    content_w: f64,
+    depth: u64,
+) -> f64 {
+    if nodes[idx].display is .None {
+        return 0.0
+    }
+    let exp_h: f64 = layout_nonneg(nodes[idx].height_px)
+    if exp_h > 0.0 {
+        return exp_h
+    }
+    let base_h: f64 = layout_nonneg(nodes[idx].intrinsic_h)
+    if depth >= nodes.len() {
+        return base_h
+    }
+    let children: Vec<u64> = layout_collect_visible_children(nodes, nodes[idx].id.to_i64())
+    if children.is_empty() {
+        return base_h
+    }
+    let gap: f64 = layout_nonneg(nodes[idx].gap_px)
+    let n: u64 = children.len()
+
+    match nodes[idx].display {
+        .None => 0.0
+        .Block | .FlexCol => {
+            let total_h: f64 = 0.0
+            let i: u64 = 0u64
+            while i < n {
+                let ci: u64 = children[i]
+                let cw: f64 = if layout_nonneg(nodes[ci].width_px) > 0.0 {
+                    layout_nonneg(nodes[ci].width_px)
+                } else {
+                    layout_nonneg(content_w - layout_horiz_chrome(nodes[ci]))
+                }
+                let ch: f64 = layout_measure_natural_h(nodes, ci, cw, depth + 1u64)
+                let cmh: f64 = layout_nonneg(ch + layout_vert_chrome(nodes[ci]))
+                total_h += cmh
+                if i + 1u64 < n {
+                    total_h += gap
+                }
+                i += 1u64
+            }
+            std.f64.max(base_h, total_h)
+        }
+        .FlexRow => {
+            let total_base_w: f64 = 0.0
+            let total_grow: f64 = 0.0
+            let i: u64 = 0u64
+            while i < n {
+                let ci: u64 = children[i]
+                let bw: f64 = layout_nonneg(nodes[ci].width_px)
+                total_base_w += layout_nonneg(bw + layout_horiz_chrome(nodes[ci]))
+                total_grow += layout_nonneg(nodes[ci].flex_grow)
+                i += 1u64
+            }
+            let total_gap: f64 = if n > 1u64 { gap * (n - 1u64).to_f64() } else { 0.0 }
+            let free_w: f64 = layout_nonneg(content_w - total_base_w - total_gap)
+            let max_h: f64 = 0.0
+            let j: u64 = 0u64
+            while j < n {
+                let ci: u64 = children[j]
+                let bw: f64 = layout_nonneg(nodes[ci].width_px)
+                let grow: f64 = layout_nonneg(nodes[ci].flex_grow)
+                let extra_w: f64 = if total_grow > 0.0 && grow > 0.0 {
+                    free_w * (grow / total_grow)
+                } else {
+                    0.0
+                }
+                let cw: f64 = bw + extra_w
+                let ch: f64 = layout_measure_natural_h(nodes, ci, cw, depth + 1u64)
+                let cmh: f64 = layout_nonneg(ch + layout_vert_chrome(nodes[ci]))
+                if cmh > max_h {
+                    max_h = cmh
+                }
+                j += 1u64
+            }
+            std.f64.max(base_h, max_h)
+        }
+    }
+}
+
+/// Lay out node `idx` and its subtree, pushing boxes into `out` in pre-order
+/// and returning this node's final `margin_box` rect.
+priv fn layout_node_recursive(
+    nodes: [LayoutNodeInput],
+    idx: u64,
+    mx: f64,
+    my: f64,
+    content_w: f64,
+    forced_content_h: f64,
+    viewport_h: f64,
+    is_root: bool,
+    mut visited: Vec<bool>,
+    mut out: Vec<LayoutBox>,
+) -> Rect {
+    if visited[idx] || nodes[idx].display is .None {
+        return Rect.zero()
+    }
+    visited[idx] = true
+
+    let exp_h: f64 = if forced_content_h > 0.0 {
+        forced_content_h
+    } else {
+        layout_nonneg(nodes[idx].height_px)
+    }
+    let init_h: f64 = if exp_h > 0.0 { exp_h } else { layout_nonneg(nodes[idx].intrinsic_h) }
+    let initial_box: LayoutBox = layout_build_box(nodes[idx], mx, my, content_w, init_h)
+    let cx: f64 = initial_box.content.x
+    let cy: f64 = initial_box.content.y
+    let cw: f64 = initial_box.content.w
+
+    // Pre-order slot so parent paints before children and children hit-test on top.
+    let slot: u64 = out.len()
+    out.push(move initial_box)
+
+    let children: Vec<u64> = layout_collect_visible_children(nodes, nodes[idx].id.to_i64())
+    let n: u64 = children.len()
+    let gap: f64 = layout_nonneg(nodes[idx].gap_px)
+
+    let children_h: f64 = 0.0
+
+    match nodes[idx].display {
+        .None => {}
+        .Block => {
+            let cursor_y: f64 = cy
+            let i: u64 = 0u64
+            while i < n {
+                let ci: u64 = children[i]
+                let child_cw: f64 = if layout_nonneg(nodes[ci].width_px) > 0.0 {
+                    layout_nonneg(nodes[ci].width_px)
+                } else {
+                    layout_nonneg(cw - layout_horiz_chrome(nodes[ci]))
+                }
+                let child_margin: Rect = layout_node_recursive(
+                    nodes,
+                    ci,
+                    cx,
+                    cursor_y,
+                    child_cw,
+                    0.0,
+                    viewport_h,
+                    false,
+                    mut visited,
+                    mut out,
+                )
+                cursor_y += child_margin.h
+                if i + 1u64 < n {
+                    cursor_y += gap
+                }
+                i += 1u64
+            }
+            children_h = layout_nonneg(cursor_y - cy)
+        }
+        .FlexRow => {
+            let total_base_w: f64 = 0.0
+            let total_grow: f64 = 0.0
+            let i: u64 = 0u64
+            while i < n {
+                let ci: u64 = children[i]
+                let bw: f64 = layout_nonneg(nodes[ci].width_px)
+                total_base_w += layout_nonneg(bw + layout_horiz_chrome(nodes[ci]))
+                total_grow += layout_nonneg(nodes[ci].flex_grow)
+                i += 1u64
+            }
+            let total_gap: f64 = if n > 1u64 { gap * (n - 1u64).to_f64() } else { 0.0 }
+            let free_w: f64 = layout_nonneg(cw - total_base_w - total_gap)
+
+            let cursor_x: f64 = cx
+            let max_child_h: f64 = 0.0
+            let j: u64 = 0u64
+            while j < n {
+                let ci: u64 = children[j]
+                let bw: f64 = layout_nonneg(nodes[ci].width_px)
+                let grow: f64 = layout_nonneg(nodes[ci].flex_grow)
+                let extra_w: f64 = if total_grow > 0.0 && grow > 0.0 {
+                    free_w * (grow / total_grow)
+                } else {
+                    0.0
+                }
+                let child_cw: f64 = bw + extra_w
+
+                // Cross-axis stretch for empty auto-height items inside fixed-height FlexRow.
+                let child_forced_h: f64 = if layout_nonneg(nodes[ci].height_px) > 0.0 {
+                    layout_nonneg(nodes[ci].height_px)
+                } else if exp_h > 0.0 {
+                    let nat_h: f64 = layout_measure_natural_h(nodes, ci, child_cw, 0u64)
+                    if nat_h > 0.0 {
+                        0.0
+                    } else {
+                        layout_nonneg(exp_h - layout_vert_chrome(nodes[ci]))
+                    }
+                } else {
+                    0.0
+                }
+
+                let child_margin: Rect = layout_node_recursive(
+                    nodes,
+                    ci,
+                    cursor_x,
+                    cy,
+                    child_cw,
+                    child_forced_h,
+                    viewport_h,
+                    false,
+                    mut visited,
+                    mut out,
+                )
+                cursor_x += child_margin.w
+                if j + 1u64 < n {
+                    cursor_x += gap
+                }
+                if child_margin.h > max_child_h {
+                    max_child_h = child_margin.h
+                }
+                j += 1u64
+            }
+            children_h = max_child_h
+        }
+        .FlexCol => {
+            let base_hs: Vec<f64> = Vec.with_capacity<f64>(n)
+            let child_cws: Vec<f64> = Vec.with_capacity<f64>(n)
+            let total_base_outer_h: f64 = 0.0
+            let total_grow: f64 = 0.0
+
+            let i: u64 = 0u64
+            while i < n {
+                let ci: u64 = children[i]
+                let child_cw: f64 = if layout_nonneg(nodes[ci].width_px) > 0.0 {
+                    layout_nonneg(nodes[ci].width_px)
+                } else {
+                    layout_nonneg(cw - layout_horiz_chrome(nodes[ci]))
+                }
+                let base_h: f64 = if layout_nonneg(nodes[ci].height_px) > 0.0 {
+                    layout_nonneg(nodes[ci].height_px)
+                } else {
+                    layout_measure_natural_h(nodes, ci, child_cw, 0u64)
+                }
+                child_cws.push(child_cw)
+                base_hs.push(base_h)
+                total_base_outer_h += layout_nonneg(base_h + layout_vert_chrome(nodes[ci]))
+                total_grow += layout_nonneg(nodes[ci].flex_grow)
+                i += 1u64
+            }
+
+            let total_gap: f64 = if n > 1u64 { gap * (n - 1u64).to_f64() } else { 0.0 }
+            let avail_h: f64 = if exp_h > 0.0 {
+                exp_h
+            } else if is_root && total_grow > 0.0 {
+                layout_nonneg(viewport_h - layout_vert_chrome(nodes[idx]))
+            } else {
+                0.0
+            }
+            let free_h: f64 = if avail_h > 0.0 {
+                layout_nonneg(avail_h - total_base_outer_h - total_gap)
+            } else {
+                0.0
+            }
+
+            let cursor_y: f64 = cy
+            let j: u64 = 0u64
+            while j < n {
+                let ci: u64 = children[j]
+                let grow: f64 = layout_nonneg(nodes[ci].flex_grow)
+                let extra_h: f64 = if total_grow > 0.0 && grow > 0.0 {
+                    free_h * (grow / total_grow)
+                } else {
+                    0.0
+                }
+                let final_child_h: f64 = base_hs[j] + extra_h
+                let child_forced_h: f64 = if extra_h > 0.0 || layout_nonneg(nodes[ci].height_px) > 0.0 {
+                    final_child_h
+                } else {
+                    0.0
+                }
+
+                let child_margin: Rect = layout_node_recursive(
+                    nodes,
+                    ci,
+                    cx,
+                    cursor_y,
+                    child_cws[j],
+                    child_forced_h,
+                    viewport_h,
+                    false,
+                    mut visited,
+                    mut out,
+                )
+                cursor_y += child_margin.h
+                if j + 1u64 < n {
+                    cursor_y += gap
+                }
+                j += 1u64
+            }
+            children_h = layout_nonneg(cursor_y - cy)
+        }
+    }
+
+    let final_h: f64 = if exp_h > 0.0 {
+        exp_h
+    } else {
+        std.f64.max(layout_nonneg(nodes[idx].intrinsic_h), children_h)
+    }
+    let final_box: LayoutBox = layout_build_box(nodes[idx], mx, my, cw, final_h)
+    let margin_rect: Rect = final_box.margin_box
+    out[slot] = move final_box
+    margin_rect
+}
+
+/// Compute deterministic Block + Flexbox box-model layout for a tree/forest of
+/// `LayoutNodeInput` nodes inside a `(viewport_w, viewport_h)` viewport.
+/// Nodes with `DisplayMode.None` (and their subtrees) are skipped.
+/// Returned boxes are in deterministic pre-order (parents before children).
+pub fn compute_layout(nodes: [LayoutNodeInput], viewport_w: f64, viewport_h: f64) -> Vec<LayoutBox> {
+    if nodes.is_empty() {
+        return []
+    }
+    let vp_w: f64 = layout_nonneg(viewport_w)
+    let vp_h: f64 = layout_nonneg(viewport_h)
+    let visited: Vec<bool> = Vec.filled<bool>(nodes.len(), false)
+    let out: Vec<LayoutBox> = Vec.with_capacity<LayoutBox>(nodes.len())
+
+    let cursor_y: f64 = 0.0
+    let i: u64 = 0u64
+    while i < nodes.len() {
+        if nodes[i].parent < 0i64 && !(nodes[i].display is .None) {
+            let root_cw: f64 = if layout_nonneg(nodes[i].width_px) > 0.0 {
+                layout_nonneg(nodes[i].width_px)
+            } else {
+                layout_nonneg(vp_w - layout_horiz_chrome(nodes[i]))
+            }
+            let root_margin: Rect = layout_node_recursive(
+                nodes,
+                i,
+                0.0,
+                cursor_y,
+                root_cw,
+                0.0,
+                vp_h,
+                true,
+                mut visited,
+                mut out,
+            )
+            cursor_y += root_margin.h
+        }
+        i += 1u64
+    }
+    out
+}
+
+/// Convenience wrapper driving `compute_layout` from structured `LayoutInput`
+/// (`BoxStyle` + `FlexDir`) descriptors.
+pub fn compute_layout_from_inputs(
+    inputs: [LayoutInput],
+    viewport_w: f64,
+    viewport_h: f64,
+) -> Vec<LayoutBox> {
+    let nodes: Vec<LayoutNodeInput> = Vec.with_capacity<LayoutNodeInput>(inputs.len())
+    let i: u64 = 0u64
+    while i < inputs.len() {
+        nodes.push(inputs[i].to_node_input())
+        i += 1u64
+    }
+    compute_layout(nodes, viewport_w, viewport_h)
+}
+
+/// Hit-test a point `(px, py)` against laid-out boxes in paint order,
+/// returning the topmost (last-painted) `node_id` whose `border_box` contains
+/// `(px, py)`, or `-1` if no box is hit.
+pub fn hit_test_layout(boxes: [LayoutBox], px: f64, py: f64) -> i64 {
+    if boxes.is_empty() || px.is_nan() || py.is_nan() {
+        return -1i64
+    }
+    let i: u64 = boxes.len()
+    while i > 0u64 {
+        i -= 1u64
+        if boxes[i].border_box.contains_point(px, py) {
+            return boxes[i].node_id.to_i64()
+        }
+    }
+    -1i64
+}

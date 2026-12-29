@@ -1,0 +1,1605 @@
+namespace browser_blood_core
+
+// Fast CSS stylesheet parser, selector specificity calculator, and cascade engine
+// for the Pure Blood non-Chromium browser engine.
+
+@derive(Copy, Eq)
+pub enum CssDisplay {
+    Block
+    Inline
+    Flex
+    None
+}
+
+@derive(Copy, Eq)
+pub enum CssFlexDirection {
+    Row
+    Column
+    RowReverse
+    ColumnReverse
+}
+
+pub struct CssCompoundSelector {
+    pub tag: str
+    pub ids: Vec<str>
+    pub classes: Vec<str>
+    pub universal: bool
+    pub invalid: bool
+}
+
+pub struct CssSelector {
+    pub raw: str
+    pub parts: Vec<CssCompoundSelector>
+    pub direct_child: Vec<bool>
+    pub specificity_ids: u32
+    pub specificity_classes: u32
+    pub specificity_tags: u32
+}
+
+pub struct CssDecl {
+    pub prop: str
+    pub value: str
+    pub important: bool
+}
+
+pub struct CssRule {
+    pub selectors: Vec<CssSelector>
+    pub declarations: Vec<CssDecl>
+    pub order: u32
+}
+
+pub struct CssStylesheet {
+    pub rules: Vec<CssRule>
+}
+
+pub struct ComputedStyle {
+    pub display: CssDisplay
+    pub width_px: i32
+    pub height_px: i32
+    pub margin_top_px: i32
+    pub margin_right_px: i32
+    pub margin_bottom_px: i32
+    pub margin_left_px: i32
+    pub padding_top_px: i32
+    pub padding_right_px: i32
+    pub padding_bottom_px: i32
+    pub padding_left_px: i32
+    pub color: str
+    pub bg: str
+    pub font_size_px: u32
+    pub flex_direction: CssFlexDirection
+}
+
+@derive(Copy)
+priv struct CssPriority {
+    important: u32
+    inline_flag: u32
+    spec_ids: u32
+    spec_classes: u32
+    spec_tags: u32
+    source_order: u32
+}
+
+priv fn css_zero_priority() -> CssPriority {
+    CssPriority {
+        important: 0u32
+        inline_flag: 0u32
+        spec_ids: 0u32
+        spec_classes: 0u32
+        spec_tags: 0u32
+        source_order: 0u32
+    }
+}
+
+priv fn css_priority_beats(cand: CssPriority, cur: CssPriority) -> bool {
+    if cand.important != cur.important {
+        return cand.important > cur.important
+    }
+    if cand.inline_flag != cur.inline_flag {
+        return cand.inline_flag > cur.inline_flag
+    }
+    if cand.spec_ids != cur.spec_ids {
+        return cand.spec_ids > cur.spec_ids
+    }
+    if cand.spec_classes != cur.spec_classes {
+        return cand.spec_classes > cur.spec_classes
+    }
+    if cand.spec_tags != cur.spec_tags {
+        return cand.spec_tags > cur.spec_tags
+    }
+    cand.source_order >= cur.source_order
+}
+
+priv fn css_spec_gt(a: (u32, u32, u32), b: (u32, u32, u32)) -> bool {
+    if a.0 != b.0 {
+        return a.0 > b.0
+    }
+    if a.1 != b.1 {
+        return a.1 > b.1
+    }
+    a.2 > b.2
+}
+
+priv fn css_is_ws(b: u8) -> bool {
+    b == ' ' || b == '\t' || b == '\n' || b == '\r' || b == 12u8
+}
+
+priv fn css_is_ident_char(b: u8) -> bool {
+    (b >= '0' && b <= '9')
+        || (b >= 'A' && b <= 'Z')
+        || (b >= 'a' && b <= 'z')
+        || b == '-'
+        || b == '_'
+        || b >= 128u8
+}
+
+priv fn css_hex_nibble(b: u8) -> u8 {
+    if b >= '0' && b <= '9' {
+        b - '0'
+    } else if b >= 'A' && b <= 'F' {
+        b - 'A' + 10u8
+    } else if b >= 'a' && b <= 'f' {
+        b - 'a' + 10u8
+    } else {
+        255u8
+    }
+}
+
+priv fn css_hex_lower_char(nibble: u8) -> u8 {
+    let v: u8 = nibble & 15u8
+    if v < 10u8 { '0' + v } else { 'a' + (v - 10u8) }
+}
+
+priv fn css_strip_comments(input: str) -> str {
+    let n: u64 = input.len()
+    if n == 0u64 || !input.contains("/*") {
+        return input.clone()
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+    let i: u64 = 0u64
+    let in_quote: u8 = 0u8
+    while i < n {
+        let b: u8 = input.byte(i)
+        if in_quote != 0u8 {
+            out.push_byte(b)
+            if b == '\\' && i + 1u64 < n {
+                out.push_byte(input.byte(i + 1u64))
+                i += 2u64
+            } else {
+                if b == in_quote {
+                    in_quote = 0u8
+                }
+                i += 1u64
+            }
+        } else if b == '"' || b == '\'' {
+            in_quote = b
+            out.push_byte(b)
+            i += 1u64
+        } else if b == '/' && i + 1u64 < n && input.byte(i + 1u64) == '*' {
+            let prev_ident: bool = if out.len() > 0u64 {
+                css_is_ident_char(out.view_of()[out.len() - 1u64])
+            } else {
+                false
+            }
+            i += 2u64
+            while i < n {
+                if input.byte(i) == '*' && i + 1u64 < n && input.byte(i + 1u64) == '/' {
+                    i += 2u64
+                    break
+                }
+                i += 1u64
+            }
+            let next_ident: bool = if i < n { css_is_ident_char(input.byte(i)) } else { false }
+            if prev_ident && next_ident {
+                out.push_byte(' ')
+            }
+        } else {
+            out.push_byte(b)
+            i += 1u64
+        }
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => input.clone()
+    }
+}
+
+/// Computes CSS selector specificity `(ids, classes, tags)` for a single selector string.
+/// Handles `#id`, `.class`, `[attr]`, `:pseudo-class`, `::pseudo-element`, element tags,
+/// `*` universal selector (0,0,0), combinators, and comments cleanly without panicking.
+pub fn selector_specificity(sel: str) -> (u32, u32, u32) {
+    let clean: str = css_strip_comments(sel)
+    let n: u64 = clean.len()
+    let ids: u32 = 0u32
+    let classes: u32 = 0u32
+    let tags: u32 = 0u32
+    let i: u64 = 0u64
+    while i < n {
+        let b: u8 = clean.byte(i)
+        if css_is_ws(b) || b == '>' || b == '+' || b == '~' || b == '*' || b == ',' {
+            i += 1u64
+        } else if b == '#' {
+            i += 1u64
+            let start: u64 = i
+            while i < n && css_is_ident_char(clean.byte(i)) {
+                i += 1u64
+            }
+            if i > start {
+                ids += 1u32
+            }
+        } else if b == '.' {
+            i += 1u64
+            let start: u64 = i
+            while i < n && css_is_ident_char(clean.byte(i)) {
+                i += 1u64
+            }
+            if i > start {
+                classes += 1u32
+            }
+        } else if b == '[' {
+            // Attribute selector `[...]` counts as 1 class-level specificity
+            i += 1u64
+            let q: u8 = 0u8
+            while i < n {
+                let ab: u8 = clean.byte(i)
+                if q != 0u8 {
+                    if ab == '\\' && i + 1u64 < n {
+                        i += 2u64
+                    } else {
+                        if ab == q {
+                            q = 0u8
+                        }
+                        i += 1u64
+                    }
+                } else if ab == '"' || ab == '\'' {
+                    q = ab
+                    i += 1u64
+                } else if ab == ']' {
+                    i += 1u64
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+            classes += 1u32
+        } else if b == ':' {
+            let is_elem: bool = i + 1u64 < n && clean.byte(i + 1u64) == ':'
+            i += if is_elem { 2u64 } else { 1u64 }
+            let start: u64 = i
+            while i < n && css_is_ident_char(clean.byte(i)) {
+                i += 1u64
+            }
+            if i > start {
+                if is_elem {
+                    tags += 1u32
+                } else {
+                    classes += 1u32
+                }
+            }
+            // Skip functional pseudo-class arguments `(...)` cleanly
+            if i < n && clean.byte(i) == '(' {
+                let depth: u32 = 1u32
+                i += 1u64
+                while i < n && depth > 0u32 {
+                    let pb: u8 = clean.byte(i)
+                    if pb == '(' {
+                        depth += 1u32
+                    } else if pb == ')' {
+                        depth -= 1u32
+                    }
+                    i += 1u64
+                }
+            }
+        } else if css_is_ident_char(b) {
+            let start: u64 = i
+            while i < n && css_is_ident_char(clean.byte(i)) {
+                i += 1u64
+            }
+            if i > start {
+                tags += 1u32
+            }
+        } else {
+            i += 1u64
+        }
+    }
+    (ids, classes, tags)
+}
+
+priv fn css_parse_compound(token: str) -> CssCompoundSelector {
+    let n: u64 = token.len()
+    let tag: str = ""
+    let ids: Vec<str> = []
+    let classes: Vec<str> = []
+    let universal: bool = false
+    let invalid: bool = n == 0u64
+
+    let i: u64 = 0u64
+    if i < n && token.byte(i) == '*' {
+        universal = true
+        i += 1u64
+    } else if i < n && css_is_ident_char(token.byte(i)) {
+        let start: u64 = i
+        while i < n && css_is_ident_char(token.byte(i)) {
+            i += 1u64
+        }
+        let tview: view str = token[start..i]
+        tag = ascii_lower(tview)
+    }
+
+    while i < n {
+        let b: u8 = token.byte(i)
+        if b == '#' {
+            i += 1u64
+            let start: u64 = i
+            while i < n && css_is_ident_char(token.byte(i)) {
+                i += 1u64
+            }
+            if i > start {
+                let id_view: view str = token[start..i]
+                ids.push(id_view.to_owned())
+            } else {
+                invalid = true
+                break
+            }
+        } else if b == '.' {
+            i += 1u64
+            let start: u64 = i
+            while i < n && css_is_ident_char(token.byte(i)) {
+                i += 1u64
+            }
+            if i > start {
+                let c_view: view str = token[start..i]
+                classes.push(c_view.to_owned())
+            } else {
+                invalid = true
+                break
+            }
+        } else {
+            // Unsupported suffix (e.g. `:hover`, `[attr]`, malformed punctuation)
+            invalid = true
+            break
+        }
+    }
+
+    CssCompoundSelector {
+        tag: move tag
+        ids: move ids
+        classes: move classes
+        universal: universal
+        invalid: invalid
+    }
+}
+
+priv fn css_parse_selector(raw_sel: str) -> Option<CssSelector> {
+    let trimmed: str = raw_sel.trim()
+    let n: u64 = trimmed.len()
+    if n == 0u64 {
+        return .None
+    }
+    let parts: Vec<CssCompoundSelector> = []
+    let direct_child: Vec<bool> = []
+    let pending_direct: bool = false
+    let invalid_comb: bool = false
+
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && css_is_ws(trimmed.byte(i)) {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        let b: u8 = trimmed.byte(i)
+        if b == '>' {
+            if parts.is_empty() || pending_direct {
+                invalid_comb = true
+            }
+            pending_direct = true
+            i += 1u64
+        } else if b == '+' || b == '~' {
+            invalid_comb = true
+            i += 1u64
+        } else {
+            let start: u64 = i
+            while i < n {
+                let tb: u8 = trimmed.byte(i)
+                if css_is_ws(tb) || tb == '>' || tb == '+' || tb == '~' {
+                    break
+                }
+                i += 1u64
+            }
+            let part_view: view str = trimmed[start..i]
+            let comp: CssCompoundSelector = css_parse_compound(part_view)
+            if invalid_comb {
+                comp.invalid = true
+            }
+            parts.push(move comp)
+            direct_child.push(pending_direct)
+            pending_direct = false
+        }
+    }
+
+    if parts.is_empty() {
+        return .None
+    }
+    if pending_direct {
+        parts[parts.len() - 1u64].invalid = true
+    }
+    let (s_id, s_cls, s_tag) = selector_specificity(trimmed)
+    .Some(CssSelector {
+        raw: move trimmed
+        parts: move parts
+        direct_child: move direct_child
+        specificity_ids: s_id
+        specificity_classes: s_cls
+        specificity_tags: s_tag
+    })
+}
+
+priv fn css_extract_important(raw_val: str) -> (str, bool) {
+    let v: str = raw_val.trim()
+    let n: u64 = v.len()
+    if n < 10u64 {
+        return (move v, false)
+    }
+    // Check suffix `important` (case-insensitive) preceded by optional spaces and `!`
+    let end: u64 = n
+    let imp: str = "important"
+    if end < 9u64 {
+        return (move v, false)
+    }
+    let imp_start: u64 = end - 9u64
+    let k: u64 = 0u64
+    while k < 9u64 {
+        let ch: u8 = v.byte(imp_start + k)
+        let low: u8 = if ch >= 'A' && ch <= 'Z' { ch + 32u8 } else { ch }
+        if low != imp.byte(k) {
+            return (move v, false)
+        }
+        k += 1u64
+    }
+    let j: u64 = imp_start
+    while j > 0u64 && css_is_ws(v.byte(j - 1u64)) {
+        j -= 1u64
+    }
+    if j > 0u64 && v.byte(j - 1u64) == '!' {
+        let before: view str = v[0u64..j - 1u64]
+        return (before.trim(), true)
+    }
+    (move v, false)
+}
+
+/// Parses a semicolon-separated declaration list (from a CSS rule block or inline `style="..."`).
+pub fn parse_css_declarations(input: str) -> Vec<CssDecl> {
+    let clean: str = css_strip_comments(input)
+    let n: u64 = clean.len()
+    let out: Vec<CssDecl> = []
+    let i: u64 = 0u64
+    while i < n {
+        // Find next `;` outside quotes and parens
+        let seg_start: u64 = i
+        let q: u8 = 0u8
+        let paren: u32 = 0u32
+        while i < n {
+            let b: u8 = clean.byte(i)
+            if q != 0u8 {
+                if b == '\\' && i + 1u64 < n {
+                    i += 2u64
+                } else {
+                    if b == q {
+                        q = 0u8
+                    }
+                    i += 1u64
+                }
+            } else if b == '"' || b == '\'' {
+                q = b
+                i += 1u64
+            } else if b == '(' {
+                paren += 1u32
+                i += 1u64
+            } else if b == ')' {
+                if paren > 0u32 {
+                    paren -= 1u32
+                }
+                i += 1u64
+            } else if b == ';' && paren == 0u32 {
+                break
+            } else {
+                i += 1u64
+            }
+        }
+        let seg_end: u64 = i
+        if i < n && clean.byte(i) == ';' {
+            i += 1u64
+        }
+
+        // Find first `:` in `clean[seg_start..seg_end]`
+        let colon: u64 = seg_end
+        let c: u64 = seg_start
+        while c < seg_end {
+            if clean.byte(c) == ':' {
+                colon = c
+                break
+            }
+            c += 1u64
+        }
+        if colon > seg_start && colon + 1u64 <= seg_end {
+            let prop_raw: view str = clean[seg_start..colon]
+            let prop: str = ascii_lower(prop_raw.trim())
+            if !prop.is_empty() {
+                let val_raw: view str = clean[colon + 1u64..seg_end]
+                let (val, imp) = css_extract_important(val_raw)
+                if !val.is_empty() {
+                    out.push(CssDecl { prop: move prop, value: move val, important: imp })
+                }
+            }
+        }
+    }
+    out
+}
+
+priv fn css_split_selectors(prelude: str) -> Vec<CssSelector> {
+    let n: u64 = prelude.len()
+    let out: Vec<CssSelector> = []
+    let i: u64 = 0u64
+    while i < n {
+        let start: u64 = i
+        let q: u8 = 0u8
+        let bracket: u32 = 0u32
+        let paren: u32 = 0u32
+        while i < n {
+            let b: u8 = prelude.byte(i)
+            if q != 0u8 {
+                if b == '\\' && i + 1u64 < n {
+                    i += 2u64
+                } else {
+                    if b == q {
+                        q = 0u8
+                    }
+                    i += 1u64
+                }
+            } else if b == '"' || b == '\'' {
+                q = b
+                i += 1u64
+            } else if b == '[' {
+                bracket += 1u32
+                i += 1u64
+            } else if b == ']' {
+                if bracket > 0u32 {
+                    bracket -= 1u32
+                }
+                i += 1u64
+            } else if b == '(' {
+                paren += 1u32
+                i += 1u64
+            } else if b == ')' {
+                if paren > 0u32 {
+                    paren -= 1u32
+                }
+                i += 1u64
+            } else if b == ',' && bracket == 0u32 && paren == 0u32 {
+                break
+            } else {
+                i += 1u64
+            }
+        }
+        let sel_view: view str = prelude[start..i]
+        if css_parse_selector(sel_view) is .Some(sel) {
+            out.push(move sel)
+        }
+        if i < n && prelude.byte(i) == ',' {
+            i += 1u64
+        }
+    }
+    out
+}
+
+/// Parses a CSS stylesheet string into a `CssStylesheet`.
+/// Strips `/* ... */` comments, handles comma-separated selector lists, `!important`,
+/// skips `@`-rules cleanly, and never panics on malformed or truncated CSS.
+pub fn parse_css(input: str) -> CssStylesheet {
+    let clean: str = css_strip_comments(input)
+    let n: u64 = clean.len()
+    let rules: Vec<CssRule> = []
+    let order: u32 = 0u32
+    let i: u64 = 0u64
+
+    while i < n {
+        while i < n && (css_is_ws(clean.byte(i)) || clean.byte(i) == ';' || clean.byte(i) == '}') {
+            i += 1u64
+        }
+        if i >= n {
+            break
+        }
+        // Skip @-rules safely (`@import ...;`, `@media ... { ... }`, `@keyframes ... { ... }`)
+        if clean.byte(i) == '@' {
+            let q: u8 = 0u8
+            while i < n {
+                let b: u8 = clean.byte(i)
+                if q != 0u8 {
+                    if b == '\\' && i + 1u64 < n {
+                        i += 2u64
+                    } else {
+                        if b == q {
+                            q = 0u8
+                        }
+                        i += 1u64
+                    }
+                } else if b == '"' || b == '\'' {
+                    q = b
+                    i += 1u64
+                } else if b == ';' {
+                    i += 1u64
+                    break
+                } else if b == '{' {
+                    let depth: u32 = 1u32
+                    i += 1u64
+                    while i < n && depth > 0u32 {
+                        let nb: u8 = clean.byte(i)
+                        if q != 0u8 {
+                            if nb == '\\' && i + 1u64 < n {
+                                i += 2u64
+                            } else {
+                                if nb == q {
+                                    q = 0u8
+                                }
+                                i += 1u64
+                            }
+                        } else if nb == '"' || nb == '\'' {
+                            q = nb
+                            i += 1u64
+                        } else if nb == '{' {
+                            depth += 1u32
+                            i += 1u64
+                        } else if nb == '}' {
+                            depth -= 1u32
+                            i += 1u64
+                        } else {
+                            i += 1u64
+                        }
+                    }
+                    break
+                } else {
+                    i += 1u64
+                }
+            }
+            continue
+        }
+
+        // Read selector prelude up to `{`
+        let sel_start: u64 = i
+        let q: u8 = 0u8
+        while i < n {
+            let b: u8 = clean.byte(i)
+            if q != 0u8 {
+                if b == '\\' && i + 1u64 < n {
+                    i += 2u64
+                } else {
+                    if b == q {
+                        q = 0u8
+                    }
+                    i += 1u64
+                }
+            } else if b == '"' || b == '\'' {
+                q = b
+                i += 1u64
+            } else if b == '{' {
+                break
+            } else {
+                i += 1u64
+            }
+        }
+        if i >= n {
+            break
+        }
+        let prelude_view: view str = clean[sel_start..i]
+        i += 1u64 // consume `{`
+
+        // Read declaration block up to matching `}` (or EOF)
+        let block_start: u64 = i
+        let brace_depth: u32 = 1u32
+        let bq: u8 = 0u8
+        while i < n && brace_depth > 0u32 {
+            let b: u8 = clean.byte(i)
+            if bq != 0u8 {
+                if b == '\\' && i + 1u64 < n {
+                    i += 2u64
+                } else {
+                    if b == bq {
+                        bq = 0u8
+                    }
+                    i += 1u64
+                }
+            } else if b == '"' || b == '\'' {
+                bq = b
+                i += 1u64
+            } else if b == '{' {
+                brace_depth += 1u32
+                i += 1u64
+            } else if b == '}' {
+                brace_depth -= 1u32
+                if brace_depth == 0u32 {
+                    break
+                }
+                i += 1u64
+            } else {
+                i += 1u64
+            }
+        }
+        let block_end: u64 = i
+        if i < n && clean.byte(i) == '}' {
+            i += 1u64
+        }
+
+        let selectors: Vec<CssSelector> = css_split_selectors(prelude_view)
+        let block_view: view str = clean[block_start..block_end]
+        let decls: Vec<CssDecl> = parse_css_declarations(block_view)
+        if !selectors.is_empty() && !decls.is_empty() {
+            rules.push(CssRule {
+                selectors: move selectors
+                declarations: move decls
+                order: order
+            })
+            order += 1u32
+        }
+    }
+
+    CssStylesheet { rules: move rules }
+}
+
+priv fn css_match_compound(arena: DomArena, node_id: u32, comp: CssCompoundSelector) -> bool {
+    if comp.invalid || node_id == DOM_NONE {
+        return false
+    }
+    let idx: u64 = node_id.to_u64()
+    if idx >= arena.nodes.len() || !(arena.nodes[idx].kind is .Element) {
+        return false
+    }
+    if !comp.tag.is_empty() && arena.nodes[idx].tag != comp.tag {
+        return false
+    }
+    if !comp.ids.is_empty() {
+        let .Some(el_id) = dom_get_attr(arena, node_id, "id") else { return false }
+        let i: u64 = 0u64
+        while i < comp.ids.len() {
+            if el_id != comp.ids[i] {
+                return false
+            }
+            i += 1u64
+        }
+    }
+    let c: u64 = 0u64
+    while c < comp.classes.len() {
+        if !dom_has_class(arena, node_id, comp.classes[c]) {
+            return false
+        }
+        c += 1u64
+    }
+    true
+}
+
+/// Returns `true` if `sel` matches `node_id` in `arena` (supports tag, `.class`, `#id`, `*`,
+/// compound selectors, descendant combinators, and direct-child `>` combinators).
+pub fn css_selector_matches(arena: DomArena, node_id: u32, sel: CssSelector) -> bool {
+    if sel.parts.is_empty() || node_id == DOM_NONE {
+        return false
+    }
+    let last_idx: u64 = sel.parts.len() - 1u64
+    if !css_match_compound(arena, node_id, sel.parts[last_idx]) {
+        return false
+    }
+    let cur: u32 = node_id
+    let part_idx: u64 = last_idx
+    while part_idx > 0u64 {
+        let need_direct: bool = sel.direct_child[part_idx]
+        part_idx -= 1u64
+        let cidx: u64 = cur.to_u64()
+        if cidx >= arena.nodes.len() {
+            return false
+        }
+        let anc: u32 = arena.nodes[cidx].parent
+        if need_direct {
+            if !css_match_compound(arena, anc, sel.parts[part_idx]) {
+                return false
+            }
+            cur = anc
+        } else {
+            let found: bool = false
+            let guard: u64 = 0u64
+            while anc != DOM_NONE && guard <= DOM_MAX_DEPTH + 4u64 {
+                guard += 1u64
+                if css_match_compound(arena, anc, sel.parts[part_idx]) {
+                    cur = anc
+                    found = true
+                    break
+                }
+                let aidx: u64 = anc.to_u64()
+                if aidx >= arena.nodes.len() {
+                    break
+                }
+                anc = arena.nodes[aidx].parent
+            }
+            if !found {
+                return false
+            }
+        }
+    }
+    true
+}
+
+priv fn css_parse_px_i32(raw: str, base_font_px: u32) -> Option<i32> {
+    let s: str = ascii_lower(raw.trim())
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    let neg: bool = false
+    if s.byte(i) == '-' {
+        neg = true
+        i += 1u64
+    } else if s.byte(i) == '+' {
+        i += 1u64
+    }
+    let int_part: i64 = 0i64
+    let has_digit: bool = false
+    while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+        has_digit = true
+        let d: i64 = (s.byte(i) - '0').to_i64()
+        if int_part < 1_000_000i64 {
+            int_part = int_part * 10i64 + d
+        }
+        i += 1u64
+    }
+    let frac_tenths: i64 = 0i64
+    if i < n && s.byte(i) == '.' {
+        i += 1u64
+        let first_frac: bool = true
+        while i < n && s.byte(i) >= '0' && s.byte(i) <= '9' {
+            has_digit = true
+            if first_frac {
+                frac_tenths = (s.byte(i) - '0').to_i64()
+                first_frac = false
+            }
+            i += 1u64
+        }
+    }
+    if !has_digit {
+        return .None
+    }
+    let unit: view str = s[i..n]
+    let px: i64 = if unit == "px" || (unit.is_empty() && int_part == 0i64 && frac_tenths == 0i64) {
+        int_part
+    } else if unit == "rem" {
+        (int_part * 160i64 + frac_tenths * 16i64) / 10i64
+    } else if unit == "em" {
+        let bf: i64 = base_font_px.to_i64()
+        (int_part * bf * 10i64 + frac_tenths * bf) / 10i64
+    } else if unit.is_empty() {
+        // Tolerate bare numeric px values
+        int_part
+    } else {
+        return .None
+    }
+    let signed: i64 = if neg { -px } else { px }
+    let clamped: i64 = if signed > 1_000_000i64 {
+        1_000_000i64
+    } else if signed < -1_000_000i64 {
+        -1_000_000i64
+    } else {
+        signed
+    }
+    .Some(clamped.to_i32())
+}
+
+priv fn css_parse_u8_clamped(raw: str) -> Option<u8> {
+    let s: str = raw.trim()
+    if s.is_empty() {
+        return .None
+    }
+    let val: u32 = 0u32
+    let i: u64 = 0u64
+    while i < s.len() {
+        let b: u8 = s.byte(i)
+        if b < '0' || b > '9' {
+            return .None
+        }
+        if val < 1000u32 {
+            val = val * 10u32 + (b - '0').to_u32()
+        }
+        i += 1u64
+    }
+    if val > 255u32 { .Some(255u8) } else { .Some(val.to_u8()) }
+}
+
+priv fn css_rgb_to_hex(r: u8, g: u8, b: u8) -> str {
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(7u64)
+    out.push_byte('#')
+    out.push_byte(css_hex_lower_char(r >> 4u8))
+    out.push_byte(css_hex_lower_char(r & 15u8))
+    out.push_byte(css_hex_lower_char(g >> 4u8))
+    out.push_byte(css_hex_lower_char(g & 15u8))
+    out.push_byte(css_hex_lower_char(b >> 4u8))
+    out.push_byte(css_hex_lower_char(b & 15u8))
+    out.to_str() catch {
+        std.Malformed { .. } => "#000000"
+    }
+}
+
+priv fn css_parse_color_token(raw: str) -> Option<str> {
+    let s: str = ascii_lower(raw.trim())
+    let n: u64 = s.len()
+    if n == 0u64 {
+        return .None
+    }
+    if s.byte(0u64) == '#' {
+        let hex_len: u64 = n - 1u64
+        if hex_len != 3u64 && hex_len != 4u64 && hex_len != 6u64 && hex_len != 8u64 {
+            return .None
+        }
+        let k: u64 = 1u64
+        while k < n {
+            if css_hex_nibble(s.byte(k)) >= 16u8 {
+                return .None
+            }
+            k += 1u64
+        }
+        if hex_len == 3u64 || hex_len == 4u64 {
+            let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(1u64 + hex_len * 2u64)
+            out.push_byte('#')
+            let j: u64 = 1u64
+            while j < n {
+                let c: u8 = s.byte(j)
+                out.push_byte(c)
+                out.push_byte(c)
+                j += 1u64
+            }
+            let expanded: str = out.to_str() catch {
+                std.Malformed { .. } => return .None
+            }
+            return .Some(move expanded)
+        }
+        return .Some(move s)
+    }
+    if s.starts_with("rgb(") && s.ends_with(")") {
+        let start: u64 = 4u64
+        let end: u64 = n - 1u64
+        let c1: u64 = end
+        let c2: u64 = end
+        let scan: u64 = start
+        while scan < end {
+            if s.byte(scan) == ',' {
+                if c1 == end {
+                    c1 = scan
+                } else if c2 == end {
+                    c2 = scan
+                } else {
+                    return .None
+                }
+            }
+            scan += 1u64
+        }
+        if c1 < end && c2 < end {
+            let p0: view str = s[start..c1]
+            let p1: view str = s[c1 + 1u64..c2]
+            let p2: view str = s[c2 + 1u64..end]
+            let .Some(r) = css_parse_u8_clamped(p0) else { return .None }
+            let .Some(g) = css_parse_u8_clamped(p1) else { return .None }
+            let .Some(b) = css_parse_u8_clamped(p2) else { return .None }
+            return .Some(css_rgb_to_hex(r, g, b))
+        }
+        return .None
+    }
+    if s == "black" {
+        return .Some("#000000")
+    }
+    if s == "white" {
+        return .Some("#ffffff")
+    }
+    if s == "red" {
+        return .Some("#ff0000")
+    }
+    if s == "green" {
+        return .Some("#008000")
+    }
+    if s == "lime" {
+        return .Some("#00ff00")
+    }
+    if s == "blue" {
+        return .Some("#0000ff")
+    }
+    if s == "yellow" {
+        return .Some("#ffff00")
+    }
+    if s == "cyan" || s == "aqua" {
+        return .Some("#00ffff")
+    }
+    if s == "magenta" || s == "fuchsia" {
+        return .Some("#ff00ff")
+    }
+    if s == "gray" || s == "grey" {
+        return .Some("#808080")
+    }
+    if s == "silver" {
+        return .Some("#c0c0c0")
+    }
+    if s == "maroon" {
+        return .Some("#800000")
+    }
+    if s == "navy" {
+        return .Some("#000080")
+    }
+    if s == "teal" {
+        return .Some("#008080")
+    }
+    if s == "olive" {
+        return .Some("#808000")
+    }
+    if s == "purple" {
+        return .Some("#800080")
+    }
+    if s == "orange" {
+        return .Some("#ffa500")
+    }
+    if s == "transparent" {
+        return .Some("#00000000")
+    }
+    .None
+}
+
+priv fn css_parse_background_color(raw: str) -> Option<str> {
+    if css_parse_color_token(raw) is .Some(c) {
+        return .Some(move c)
+    }
+    // Scan whitespace-separated tokens (respecting parens) for a color token in `background:` shorthand
+    let n: u64 = raw.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && css_is_ws(raw.byte(i)) {
+            i += 1u64
+        }
+        let start: u64 = i
+        let paren: u32 = 0u32
+        while i < n {
+            let b: u8 = raw.byte(i)
+            if b == '(' {
+                paren += 1u32
+            } else if b == ')' && paren > 0u32 {
+                paren -= 1u32
+            } else if css_is_ws(b) && paren == 0u32 {
+                break
+            }
+            i += 1u64
+        }
+        if i > start {
+            let tok: view str = raw[start..i]
+            if css_parse_color_token(tok) is .Some(c) {
+                return .Some(move c)
+            }
+        }
+    }
+    .None
+}
+
+priv fn css_split_ws_tokens(s: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let n: u64 = s.len()
+    let i: u64 = 0u64
+    while i < n {
+        while i < n && css_is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        let start: u64 = i
+        while i < n && !css_is_ws(s.byte(i)) {
+            i += 1u64
+        }
+        if i > start {
+            let tok: view str = s[start..i]
+            out.push(tok.to_owned())
+        }
+    }
+    out
+}
+
+priv fn css_parse_box_4(raw: str, base_font_px: u32, allow_negative: bool) -> Option<(i32, i32, i32, i32)> {
+    let toks: Vec<str> = css_split_ws_tokens(raw)
+    if toks.is_empty() || toks.len() > 4u64 {
+        return .None
+    }
+    let vals: Vec<i32> = Vec.with_capacity<i32>(toks.len())
+    let i: u64 = 0u64
+    while i < toks.len() {
+        let .Some(px) = css_parse_px_i32(toks[i], base_font_px) else { return .None }
+        if !allow_negative && px < 0i32 {
+            return .None
+        }
+        vals.push(px)
+        i += 1u64
+    }
+    if vals.len() == 1u64 {
+        .Some((vals[0u64], vals[0u64], vals[0u64], vals[0u64]))
+    } else if vals.len() == 2u64 {
+        .Some((vals[0u64], vals[1u64], vals[0u64], vals[1u64]))
+    } else if vals.len() == 3u64 {
+        .Some((vals[0u64], vals[1u64], vals[2u64], vals[1u64]))
+    } else {
+        .Some((vals[0u64], vals[1u64], vals[2u64], vals[3u64]))
+    }
+}
+
+priv fn css_parse_display(raw: str) -> Option<CssDisplay> {
+    let s: str = ascii_lower(raw.trim())
+    if s == "block" {
+        .Some(.Block)
+    } else if s == "inline" || s == "inline-block" {
+        .Some(.Inline)
+    } else if s == "flex" || s == "inline-flex" {
+        .Some(.Flex)
+    } else if s == "none" {
+        .Some(.None)
+    } else {
+        .None
+    }
+}
+
+priv fn css_parse_flex_direction(raw: str) -> Option<CssFlexDirection> {
+    let s: str = ascii_lower(raw.trim())
+    if s == "row" {
+        .Some(.Row)
+    } else if s == "column" {
+        .Some(.Column)
+    } else if s == "row-reverse" {
+        .Some(.RowReverse)
+    } else if s == "column-reverse" {
+        .Some(.ColumnReverse)
+    } else {
+        .None
+    }
+}
+
+priv fn css_parse_font_size(raw: str, inherited_px: u32) -> Option<u32> {
+    let s: str = ascii_lower(raw.trim())
+    if s == "small" {
+        return .Some(13u32)
+    }
+    if s == "medium" {
+        return .Some(16u32)
+    }
+    if s == "large" {
+        return .Some(18u32)
+    }
+    if s == "x-large" {
+        return .Some(24u32)
+    }
+    if s == "xx-large" {
+        return .Some(32u32)
+    }
+    let .Some(px) = css_parse_px_i32(s, inherited_px) else { return .None }
+    if px < 0i32 {
+        return .None
+    }
+    let clamped: u32 = if px > 1024i32 { 1024u32 } else { px.to_u32() }
+    .Some(clamped)
+}
+
+priv fn css_ua_default_display(tag: str) -> CssDisplay {
+    if tag == "head"
+        || tag == "meta"
+        || tag == "title"
+        || tag == "link"
+        || tag == "style"
+        || tag == "script"
+        || tag == "template"
+    {
+        .None
+    } else if tag == "span"
+        || tag == "a"
+        || tag == "em"
+        || tag == "strong"
+        || tag == "b"
+        || tag == "i"
+        || tag == "u"
+        || tag == "small"
+        || tag == "code"
+        || tag == "label"
+        || tag == "img"
+        || tag == "br"
+        || tag == "input"
+        || tag == "button"
+        || tag == "abbr"
+        || tag == "cite"
+        || tag == "q"
+        || tag == "sub"
+        || tag == "sup"
+        || tag == "time"
+        || tag == "mark"
+    {
+        .Inline
+    } else {
+        .Block
+    }
+}
+
+priv fn css_ua_default_font_size(tag: str, inherited_px: u32) -> u32 {
+    if tag == "h1" {
+        32u32
+    } else if tag == "h2" {
+        24u32
+    } else if tag == "h3" {
+        20u32
+    } else if tag == "h4" {
+        16u32
+    } else if tag == "h5" {
+        14u32
+    } else if tag == "h6" {
+        12u32
+    } else {
+        inherited_px
+    }
+}
+
+priv struct CssCascadeState {
+    style: ComputedStyle
+    p_display: CssPriority
+    p_width: CssPriority
+    p_height: CssPriority
+    p_mt: CssPriority
+    p_mr: CssPriority
+    p_mb: CssPriority
+    p_ml: CssPriority
+    p_pt: CssPriority
+    p_pr: CssPriority
+    p_pb: CssPriority
+    p_pl: CssPriority
+    p_color: CssPriority
+    p_bg: CssPriority
+    p_font_size: CssPriority
+    p_flex_dir: CssPriority
+}
+
+priv fn css_apply_decl(
+    mut st: CssCascadeState,
+    decl: CssDecl,
+    prio: CssPriority,
+    inherited_font_px: u32,
+) {
+    let p: str = decl.prop
+    if p == "display" {
+        if css_priority_beats(prio, st.p_display) {
+            if css_parse_display(decl.value) is .Some(d) {
+                st.style.display = d
+                st.p_display = prio
+            }
+        }
+    } else if p == "width" {
+        if css_priority_beats(prio, st.p_width) {
+            let low: str = ascii_lower(decl.value.trim())
+            if low == "auto" {
+                st.style.width_px = -1i32
+                st.p_width = prio
+            } else if css_parse_px_i32(low, st.style.font_size_px) is .Some(px) && px >= 0i32 {
+                st.style.width_px = px
+                st.p_width = prio
+            }
+        }
+    } else if p == "height" {
+        if css_priority_beats(prio, st.p_height) {
+            let low: str = ascii_lower(decl.value.trim())
+            if low == "auto" {
+                st.style.height_px = -1i32
+                st.p_height = prio
+            } else if css_parse_px_i32(low, st.style.font_size_px) is .Some(px) && px >= 0i32 {
+                st.style.height_px = px
+                st.p_height = prio
+            }
+        }
+    } else if p == "margin" {
+        if css_parse_box_4(decl.value, st.style.font_size_px, true) is .Some(box4) {
+            if css_priority_beats(prio, st.p_mt) {
+                st.style.margin_top_px = box4.0
+                st.p_mt = prio
+            }
+            if css_priority_beats(prio, st.p_mr) {
+                st.style.margin_right_px = box4.1
+                st.p_mr = prio
+            }
+            if css_priority_beats(prio, st.p_mb) {
+                st.style.margin_bottom_px = box4.2
+                st.p_mb = prio
+            }
+            if css_priority_beats(prio, st.p_ml) {
+                st.style.margin_left_px = box4.3
+                st.p_ml = prio
+            }
+        }
+    } else if p == "margin-top" {
+        if css_priority_beats(prio, st.p_mt) {
+            if css_parse_px_i32(decl.value, st.style.font_size_px) is .Some(px) {
+                st.style.margin_top_px = px
+                st.p_mt = prio
+            }
+        }
+    } else if p == "margin-right" {
+        if css_priority_beats(prio, st.p_mr) {
+            if css_parse_px_i32(decl.value, st.style.font_size_px) is .Some(px) {
+                st.style.margin_right_px = px
+                st.p_mr = prio
+            }
+        }
+    } else if p == "margin-bottom" {
+        if css_priority_beats(prio, st.p_mb) {
+            if css_parse_px_i32(decl.value, st.style.font_size_px) is .Some(px) {
+                st.style.margin_bottom_px = px
+                st.p_mb = prio
+            }
+        }
+    } else if p == "margin-left" {
+        if css_priority_beats(prio, st.p_ml) {
+            if css_parse_px_i32(decl.value, st.style.font_size_px) is .Some(px) {
+                st.style.margin_left_px = px
+                st.p_ml = prio
+            }
+        }
+    } else if p == "padding" {
+        if css_parse_box_4(decl.value, st.style.font_size_px, false) is .Some(box4) {
+            if css_priority_beats(prio, st.p_pt) {
+                st.style.padding_top_px = box4.0
+                st.p_pt = prio
+            }
+            if css_priority_beats(prio, st.p_pr) {
+                st.style.padding_right_px = box4.1
+                st.p_pr = prio
+            }
+            if css_priority_beats(prio, st.p_pb) {
+                st.style.padding_bottom_px = box4.2
+                st.p_pb = prio
+            }
+            if css_priority_beats(prio, st.p_pl) {
+                st.style.padding_left_px = box4.3
+                st.p_pl = prio
+            }
+        }
+    } else if p == "padding-top" {
+        if css_priority_beats(prio, st.p_pt) {
+            if css_parse_px_i32(decl.value, st.style.font_size_px) is .Some(px) && px >= 0i32 {
+                st.style.padding_top_px = px
+                st.p_pt = prio
+            }
+        }
+    } else if p == "padding-right" {
+        if css_priority_beats(prio, st.p_pr) {
+            if css_parse_px_i32(decl.value, st.style.font_size_px) is .Some(px) && px >= 0i32 {
+                st.style.padding_right_px = px
+                st.p_pr = prio
+            }
+        }
+    } else if p == "padding-bottom" {
+        if css_priority_beats(prio, st.p_pb) {
+            if css_parse_px_i32(decl.value, st.style.font_size_px) is .Some(px) && px >= 0i32 {
+                st.style.padding_bottom_px = px
+                st.p_pb = prio
+            }
+        }
+    } else if p == "padding-left" {
+        if css_priority_beats(prio, st.p_pl) {
+            if css_parse_px_i32(decl.value, st.style.font_size_px) is .Some(px) && px >= 0i32 {
+                st.style.padding_left_px = px
+                st.p_pl = prio
+            }
+        }
+    } else if p == "color" {
+        if css_priority_beats(prio, st.p_color) {
+            if css_parse_color_token(decl.value) is .Some(hex) {
+                st.style.color = move hex
+                st.p_color = prio
+            }
+        }
+    } else if p == "background-color" || p == "background" {
+        if css_priority_beats(prio, st.p_bg) {
+            if css_parse_background_color(decl.value) is .Some(hex) {
+                st.style.bg = move hex
+                st.p_bg = prio
+            }
+        }
+    } else if p == "font-size" {
+        if css_priority_beats(prio, st.p_font_size) {
+            if css_parse_font_size(decl.value, inherited_font_px) is .Some(sz) {
+                st.style.font_size_px = sz
+                st.p_font_size = prio
+            }
+        }
+    } else if p == "flex-direction" {
+        if css_priority_beats(prio, st.p_flex_dir) {
+            if css_parse_flex_direction(decl.value) is .Some(fd) {
+                st.style.flex_direction = fd
+                st.p_flex_dir = prio
+            }
+        }
+    }
+}
+
+priv fn css_compute_node_with_inherited(
+    arena: DomArena,
+    node_id: u32,
+    sheet: CssStylesheet,
+    inherited_color: str,
+    inherited_font_px: u32,
+) -> ComputedStyle {
+    let idx: u64 = node_id.to_u64()
+    if node_id == DOM_NONE || idx >= arena.nodes.len() {
+        return ComputedStyle {
+            display: .Block
+            width_px: -1i32
+            height_px: -1i32
+            margin_top_px: 0i32
+            margin_right_px: 0i32
+            margin_bottom_px: 0i32
+            margin_left_px: 0i32
+            padding_top_px: 0i32
+            padding_right_px: 0i32
+            padding_bottom_px: 0i32
+            padding_left_px: 0i32
+            color: inherited_color.clone()
+            bg: "#00000000"
+            font_size_px: inherited_font_px
+            flex_direction: .Row
+        }
+    }
+    let tag: str = arena.nodes[idx].tag.clone()
+    let ua_display: CssDisplay = if arena.nodes[idx].kind is .Element {
+        css_ua_default_display(tag)
+    } else if arena.nodes[idx].kind is .Text {
+        .Inline
+    } else if arena.nodes[idx].kind is .Comment {
+        .None
+    } else {
+        .Block
+    }
+    let ua_font: u32 = if arena.nodes[idx].kind is .Element {
+        css_ua_default_font_size(tag, inherited_font_px)
+    } else {
+        inherited_font_px
+    }
+    let z: CssPriority = css_zero_priority()
+    let st: CssCascadeState = CssCascadeState {
+        style: ComputedStyle {
+            display: ua_display
+            width_px: -1i32
+            height_px: -1i32
+            margin_top_px: 0i32
+            margin_right_px: 0i32
+            margin_bottom_px: 0i32
+            margin_left_px: 0i32
+            padding_top_px: 0i32
+            padding_right_px: 0i32
+            padding_bottom_px: 0i32
+            padding_left_px: 0i32
+            color: inherited_color.clone()
+            bg: "#00000000"
+            font_size_px: ua_font
+            flex_direction: .Row
+        }
+        p_display: z
+        p_width: z
+        p_height: z
+        p_mt: z
+        p_mr: z
+        p_mb: z
+        p_ml: z
+        p_pt: z
+        p_pr: z
+        p_pb: z
+        p_pl: z
+        p_color: z
+        p_bg: z
+        p_font_size: z
+        p_flex_dir: z
+    }
+
+    if !(arena.nodes[idx].kind is .Element) {
+        return st.style
+    }
+
+    // Apply matching stylesheet rules (author origin, inline_flag = 0)
+    let seq: u32 = 1u32
+    let r: u64 = 0u64
+    while r < sheet.rules.len() {
+        let matched: bool = false
+        let best_spec: (u32, u32, u32) = (0u32, 0u32, 0u32)
+        let s: u64 = 0u64
+        while s < sheet.rules[r].selectors.len() {
+            if css_selector_matches(arena, node_id, sheet.rules[r].selectors[s]) {
+                let sp: (u32, u32, u32) = (
+                    sheet.rules[r].selectors[s].specificity_ids,
+                    sheet.rules[r].selectors[s].specificity_classes,
+                    sheet.rules[r].selectors[s].specificity_tags,
+                )
+                if !matched || css_spec_gt(sp, best_spec) {
+                    matched = true
+                    best_spec = sp
+                }
+            }
+            s += 1u64
+        }
+        if matched {
+            let d: u64 = 0u64
+            while d < sheet.rules[r].declarations.len() {
+                let imp_flag: u32 = if sheet.rules[r].declarations[d].important { 1u32 } else { 0u32 }
+                let prio: CssPriority = CssPriority {
+                    important: imp_flag
+                    inline_flag: 0u32
+                    spec_ids: best_spec.0
+                    spec_classes: best_spec.1
+                    spec_tags: best_spec.2
+                    source_order: seq
+                }
+                seq += 1u32
+                css_apply_decl(mut st, sheet.rules[r].declarations[d], prio, inherited_font_px)
+                d += 1u64
+            }
+        }
+        r += 1u64
+    }
+
+    // Apply inline `style="..."` declarations (inline_flag = 1)
+    if dom_get_attr(arena, node_id, "style") is .Some(inline_str) {
+        let inline_decls: Vec<CssDecl> = parse_css_declarations(inline_str)
+        let d: u64 = 0u64
+        while d < inline_decls.len() {
+            let imp_flag: u32 = if inline_decls[d].important { 1u32 } else { 0u32 }
+            let prio: CssPriority = CssPriority {
+                important: imp_flag
+                inline_flag: 1u32
+                spec_ids: 0u32
+                spec_classes: 0u32
+                spec_tags: 0u32
+                source_order: seq
+            }
+            seq += 1u32
+            css_apply_decl(mut st, inline_decls[d], prio, inherited_font_px)
+            d += 1u64
+        }
+    }
+
+    st.style
+}
+
+/// Computes the final cascaded `ComputedStyle` for `node_id` in `arena` against `sheet`.
+/// Applies UA defaults, inherited `color`/`font-size` from ancestor elements,
+/// CSS selector specificity, cascade source order, `!important`, and inline `style="..."`.
+pub fn compute_style(arena: DomArena, node_id: u32, sheet: CssStylesheet) -> ComputedStyle {
+    let idx: u64 = node_id.to_u64()
+    if node_id == DOM_NONE || idx >= arena.nodes.len() {
+        return css_compute_node_with_inherited(arena, node_id, sheet, "#000000", 16u32)
+    }
+    // Collect element ancestor chain iteratively (leaf -> root), then resolve top-down
+    let chain: Vec<u32> = []
+    let cur: u32 = arena.nodes[idx].parent
+    let guard: u64 = 0u64
+    while cur != DOM_NONE && guard <= DOM_MAX_DEPTH + 4u64 {
+        guard += 1u64
+        let cidx: u64 = cur.to_u64()
+        if cidx >= arena.nodes.len() {
+            break
+        }
+        if arena.nodes[cidx].kind is .Element {
+            chain.push(cur)
+        }
+        cur = arena.nodes[cidx].parent
+    }
+    let inh_color: str = "#000000"
+    let inh_font: u32 = 16u32
+    let k: u64 = chain.len()
+    while k > 0u64 {
+        k -= 1u64
+        let anc_style: ComputedStyle = css_compute_node_with_inherited(
+            arena,
+            chain[k],
+            sheet,
+            inh_color,
+            inh_font,
+        )
+        inh_color = anc_style.color
+        inh_font = anc_style.font_size_px
+    }
+    css_compute_node_with_inherited(arena, node_id, sheet, inh_color, inh_font)
+}

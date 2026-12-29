@@ -1,0 +1,259 @@
+namespace browser_blood_core
+
+// Deterministic Content-Addressed Memory-Budgeted LRU Response Cache for `ce://`
+// and HTTP responses in CE Browser.
+//
+// Guarantees:
+// - Strict memory budget (`used_bytes <= max_bytes`): oversized entries (`body_len > max_bytes`)
+//   are cleanly rejected without mutating or corrupting `used_bytes`.
+// - Overflow-safe TTL expiration checks (never computes `created_ms + ttl_ms`).
+// - Immutable `ce://` CID pinning (`immutable_ce == true`): never TTL-expires and is
+//   preserved ahead of mutable HTTP entries during LRU eviction under memory pressure.
+// - Deterministic tie-breaking on LRU eviction (`immutable_ce`, then `last_hit_ms`,
+//   then `created_ms`, then slot index).
+
+pub struct CacheEntry {
+    pub key: str
+    pub cid: str
+    pub content_type: str
+    pub body_len: u64
+    pub created_ms: u64
+    pub ttl_ms: u64
+    pub last_hit_ms: u64
+    pub immutable_ce: bool
+}
+
+pub struct ResponseCache {
+    pub entries: Vec<CacheEntry>
+    pub max_bytes: u64
+    pub used_bytes: u64
+    pub hits: u64
+    pub misses: u64
+    pub evictions: u64
+}
+
+/// Create an empty response cache bounded to `max_bytes`.
+pub fn cache_new(max_bytes: u64) -> ResponseCache {
+    ResponseCache {
+        entries: []
+        max_bytes: max_bytes
+        used_bytes: 0u64
+        hits: 0u64
+        misses: 0u64
+        evictions: 0u64
+    }
+}
+
+/// Overflow-safe TTL expiration check.
+/// Immutable `ce://` entries (`immutable_ce == true`) never expire.
+pub fn cache_entry_is_expired(entry: CacheEntry, now_ms: u64) -> bool {
+    if entry.immutable_ce {
+        return false
+    }
+    if entry.ttl_ms == 0u64 {
+        return true
+    }
+    if now_ms < entry.created_ms {
+        return false
+    }
+    (now_ms - entry.created_ms) >= entry.ttl_ms
+}
+
+priv fn cache_find_key_idx(c: ResponseCache, key: str) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].key == key {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn cache_remove_at(mut c: ResponseCache, idx: u64) -> u64 {
+    let removed: CacheEntry = c.entries.remove(idx) catch {
+        NotFound { .. } => return 0u64
+    }
+    let sz: u64 = removed.body_len
+    if c.used_bytes >= sz {
+        c.used_bytes -= sz
+    } else {
+        c.used_bytes = 0u64
+    }
+    sz
+}
+
+/// Select the next deterministic LRU victim index:
+/// 1. Mutable entries (`immutable_ce == false`) are always evicted before pinned `ce://` entries.
+/// 2. Within the same tier, smallest `last_hit_ms` is evicted first.
+/// 3. Tie-break by smallest `created_ms`, then lowest index.
+priv fn cache_pick_lru_victim(c: ResponseCache) -> Option<u64> {
+    let n: u64 = c.entries.len()
+    if n == 0u64 {
+        return .None
+    }
+    let best_idx: u64 = 0u64
+    let i: u64 = 1u64
+    while i < n {
+        let cand_imm: bool = c.entries[i].immutable_ce
+        let best_imm: bool = c.entries[best_idx].immutable_ce
+        let better: bool = if !cand_imm && best_imm {
+            true
+        } else if cand_imm && !best_imm {
+            false
+        } else if c.entries[i].last_hit_ms < c.entries[best_idx].last_hit_ms {
+            true
+        } else if c.entries[i].last_hit_ms > c.entries[best_idx].last_hit_ms {
+            false
+        } else {
+            c.entries[i].created_ms < c.entries[best_idx].created_ms
+        }
+        if better {
+            best_idx = i
+        }
+        i += 1u64
+    }
+    .Some(best_idx)
+}
+
+/// Evict least-recently-used entries until at least `needed_bytes` have been freed
+/// (or the cache is empty). Mutable entries are evicted ahead of pinned `immutable_ce`
+/// entries. Returns total bytes freed and increments `c.evictions` per evicted entry.
+pub fn cache_evict_lru(mut c: ResponseCache, needed_bytes: u64) -> u64 {
+    if needed_bytes == 0u64 || c.entries.is_empty() {
+        return 0u64
+    }
+    let freed: u64 = 0u64
+    while freed < needed_bytes && !c.entries.is_empty() {
+        let .Some(victim) = cache_pick_lru_victim(c) else { break }
+        let sz: u64 = cache_remove_at(mut c, victim)
+        c.evictions += 1u64
+        if freed <= std.u64.MAX - sz {
+            freed += sz
+        } else {
+            freed = std.u64.MAX
+        }
+    }
+    freed
+}
+
+/// Insert or replace a cache entry while strictly enforcing `c.max_bytes`.
+/// Returns `false` (leaving cache state and `used_bytes` untouched) if `max_bytes == 0`
+/// or `entry.body_len > c.max_bytes`.
+pub fn cache_put(mut c: ResponseCache, entry: CacheEntry) -> bool {
+    if c.max_bytes == 0u64 || entry.body_len > c.max_bytes {
+        return false
+    }
+    if cache_find_key_idx(c, entry.key) is .Some(existing) {
+        let old_len: u64 = c.entries[existing].body_len
+        if entry.body_len <= old_len {
+            let diff: u64 = old_len - entry.body_len
+            if c.used_bytes >= diff {
+                c.used_bytes -= diff
+            } else {
+                c.used_bytes = 0u64
+            }
+            c.entries.set(existing, entry.clone()) catch {
+                NotFound { .. } => return false
+            }
+            return true
+        }
+        let _old_sz: u64 = cache_remove_at(mut c, existing)
+    }
+    let free: u64 = if c.used_bytes <= c.max_bytes {
+        c.max_bytes - c.used_bytes
+    } else {
+        0u64
+    }
+    if entry.body_len > free {
+        let deficit: u64 = entry.body_len - free
+        let _freed: u64 = cache_evict_lru(mut c, deficit)
+    }
+    let avail_after: u64 = if c.used_bytes <= c.max_bytes {
+        c.max_bytes - c.used_bytes
+    } else {
+        0u64
+    }
+    if entry.body_len > avail_after {
+        return false
+    }
+    c.entries.push(entry.clone())
+    c.used_bytes += entry.body_len
+    true
+}
+
+/// Look up an entry by `key` at timestamp `now_ms`.
+/// Returns the entry index (`>= 0`) on a valid hit and updates `last_hit_ms` and `hits`.
+/// Returns `-1` on miss or TTL expiration (removing expired mutable entries and
+/// incrementing `misses`). Immutable `ce://` entries never TTL-expire.
+pub fn cache_get(mut c: ResponseCache, key: str, now_ms: u64) -> i64 {
+    let .Some(idx) = cache_find_key_idx(c, key) else {
+        c.misses += 1u64
+        return -1i64
+    }
+    if cache_entry_is_expired(c.entries[idx], now_ms) {
+        let _expired_sz: u64 = cache_remove_at(mut c, idx)
+        c.misses += 1u64
+        return -1i64
+    }
+    let updated: CacheEntry = c.entries[idx].clone()
+    updated.last_hit_ms = now_ms
+    c.entries.set(idx, move updated) catch {
+        NotFound { .. } => {
+            c.misses += 1u64
+            return -1i64
+        }
+    }
+    c.hits += 1u64
+    idx.to_i64()
+}
+
+/// Look up a cached entry by its content-addressed `cid` (returns index or `-1`).
+/// Does not mutate hit/miss counters.
+pub fn cache_find_by_cid(c: ResponseCache, cid: str) -> i64 {
+    if cid.is_empty() {
+        return -1i64
+    }
+    let i: u64 = 0u64
+    while i < c.entries.len() {
+        if c.entries[i].cid == cid {
+            return i.to_i64()
+        }
+        i += 1u64
+    }
+    -1i64
+}
+
+/// Remove an entry by `key` and reclaim its `body_len` from `used_bytes`.
+/// Returns `true` if the key existed and was removed, `false` otherwise.
+pub fn cache_invalidate_key(mut c: ResponseCache, key: str) -> bool {
+    let .Some(idx) = cache_find_key_idx(c, key) else {
+        return false
+    }
+    let _sz: u64 = cache_remove_at(mut c, idx)
+    true
+}
+
+/// Return cache hit rate in basis points (`0..=10000`, where `10000` = 100.00%).
+/// Returns `0` when no lookups have been recorded; overflow-safe across full `u64` range.
+pub fn cache_hit_rate_bps(c: ResponseCache) -> u32 {
+    if c.hits == 0u64 {
+        return 0u32
+    }
+    if c.misses == 0u64 {
+        return 10000u32
+    }
+    let max_safe_hits: u64 = std.u64.MAX / 10000u64
+    if c.hits <= max_safe_hits && c.misses <= std.u64.MAX - c.hits {
+        let total: u64 = c.hits + c.misses
+        return ((c.hits * 10000u64) / total).to_u32()
+    }
+    // Overflow-safe scaling for astronomical counters (shift by 15 bits so h*10000 and h+m cannot overflow).
+    let h: u64 = c.hits >> 15u64
+    let m: u64 = c.misses >> 15u64
+    let total: u64 = h + m
+    if total == 0u64 {
+        return 0u32
+    }
+    ((h * 10000u64) / total).to_u32()
+}

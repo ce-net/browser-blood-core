@@ -1,0 +1,635 @@
+namespace browser_blood_core
+
+// Unit tests for the Pure Blood Block+Flexbox Layout Engine (`layout.blood`)
+// and Tiled 256x256 Display-List Paint Pipeline (`paint.blood`).
+
+priv fn lp_approx_eq(a: f64, b: f64) -> bool {
+    (a - b).abs() < 0.0001
+}
+
+priv fn lp_rect_eq(r: Rect, x: f64, y: f64, w: f64, h: f64) -> bool {
+    lp_approx_eq(r.x, x)
+        && lp_approx_eq(r.y, y)
+        && lp_approx_eq(r.w, w)
+        && lp_approx_eq(r.h, h)
+}
+
+priv fn lp_find_box(boxes: [LayoutBox], node_id: u32) -> Option<LayoutBox> {
+    let i: u64 = 0u64
+    while i < boxes.len() {
+        if boxes[i].node_id == node_id {
+            return .Some(boxes[i].clone())
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn lp_find_tile(tiles: [TileBucket], tx: u32, ty: u32) -> Option<u64> {
+    let i: u64 = 0u64
+    while i < tiles.len() {
+        if tiles[i].tx == tx && tiles[i].ty == ty {
+            return .Some(i)
+        }
+        i += 1u64
+    }
+    .None
+}
+
+// --- Layout: Block flow stacking & box-model math ---
+
+test "layout block flow stacks vertically with exact margin, border, and padding math" {
+    let nodes: [LayoutNodeInput; 3] = [
+        LayoutNodeInput {
+            id: 1u32
+            parent: -1i64
+            display: .Block
+            width_px: 0.0
+            height_px: 0.0
+            margin: Edges { top: 10.0, right: 20.0, bottom: 10.0, left: 20.0 }
+            padding: Edges { top: 8.0, right: 8.0, bottom: 8.0, left: 8.0 }
+            border: Edges { top: 2.0, right: 2.0, bottom: 2.0, left: 2.0 }
+        }
+        LayoutNodeInput {
+            id: 2u32
+            parent: 1i64
+            display: .Block
+            height_px: 40.0
+            margin: Edges { top: 5.0, right: 4.0, bottom: 5.0, left: 4.0 }
+            padding: Edges { top: 3.0, right: 6.0, bottom: 3.0, left: 6.0 }
+            border: Edges { top: 1.0, right: 1.0, bottom: 1.0, left: 1.0 }
+        }
+        LayoutNodeInput {
+            id: 3u32
+            parent: 1i64
+            display: .Block
+            width_px: 120.0
+            intrinsic_h: 25.0
+            margin: Edges { top: 6.0, right: 0.0, bottom: 4.0, left: 10.0 }
+        }
+    ]
+
+    let boxes: Vec<LayoutBox> = compute_layout(nodes, 400.0, 600.0)
+    assert(boxes.len() == 3u64)
+    // Pre-order: parent first, then children
+    assert(boxes[0u64].node_id == 1u32)
+    assert(boxes[1u64].node_id == 2u32)
+    assert(boxes[2u64].node_id == 3u32)
+
+    // Root horizontal chrome = margin(40) + border(4) + padding(16) = 60 => content.w = 340
+    // Child 2 outer height = margin(10) + border(2) + padding(6) + content(40) = 58
+    // Child 2 horizontal chrome = margin(8) + border(2) + padding(12) = 22 => content.w = 340 - 22 = 318
+    // Child 3 outer height = margin(10) + content(25) = 35
+    // Root content.h = 58 + 35 = 93
+    // Root border_box.h = 93 + padding(16) + border(4) = 113; margin_box.h = 113 + margin(20) = 133
+    let b1: LayoutBox = boxes[0u64].clone()
+    assert(lp_rect_eq(b1.margin_box, 0.0, 0.0, 400.0, 133.0))
+    assert(lp_rect_eq(b1.border_box, 20.0, 10.0, 360.0, 113.0))
+    assert(lp_rect_eq(b1.padding_box, 22.0, 12.0, 356.0, 109.0))
+    assert(lp_rect_eq(b1.content, 30.0, 20.0, 340.0, 93.0))
+
+    // Child 2 starts at parent content origin (30, 20)
+    let b2: LayoutBox = boxes[1u64].clone()
+    assert(lp_rect_eq(b2.margin_box, 30.0, 20.0, 340.0, 58.0))
+    assert(lp_rect_eq(b2.border_box, 34.0, 25.0, 332.0, 48.0))
+    assert(lp_rect_eq(b2.padding_box, 35.0, 26.0, 330.0, 46.0))
+    assert(lp_rect_eq(b2.content, 41.0, 29.0, 318.0, 40.0))
+
+    // Child 3 stacks right beneath Child 2's margin box (y = 20 + 58 = 78)
+    let b3: LayoutBox = boxes[2u64].clone()
+    assert(lp_rect_eq(b3.margin_box, 30.0, 78.0, 130.0, 35.0))
+    assert(lp_rect_eq(b3.border_box, 40.0, 84.0, 120.0, 25.0))
+    assert(lp_rect_eq(b3.content, 40.0, 84.0, 120.0, 25.0))
+}
+
+// --- Layout: DisplayMode.None exclusion ---
+
+test "layout skips DisplayMode.None nodes and their entire subtrees without adding space or gaps" {
+    let nodes: [LayoutNodeInput; 5] = [
+        LayoutNodeInput {
+            id: 1u32
+            parent: -1i64
+            display: .FlexRow
+            width_px: 300.0
+            height_px: 50.0
+            gap_px: 20.0
+        }
+        LayoutNodeInput {
+            id: 2u32
+            parent: 1i64
+            display: .Block
+            flex_grow: 1.0
+            height_px: 50.0
+        }
+        LayoutNodeInput {
+            id: 3u32
+            parent: 1i64
+            display: .None
+            width_px: 100.0
+            height_px: 50.0
+            flex_grow: 5.0
+        }
+        LayoutNodeInput {
+            id: 4u32
+            parent: 3i64
+            display: .Block
+            width_px: 80.0
+            height_px: 40.0
+        }
+        LayoutNodeInput {
+            id: 5u32
+            parent: 1i64
+            display: .Block
+            flex_grow: 1.0
+            height_px: 50.0
+        }
+    ]
+
+    let boxes: Vec<LayoutBox> = compute_layout(nodes, 800.0, 600.0)
+    // Only nodes 1, 2, 5 are visible; 3 (None) and 4 (child of None) are skipped
+    assert(boxes.len() == 3u64)
+    assert(lp_find_box(boxes, 3u32) is .None)
+    assert(lp_find_box(boxes, 4u32) is .None)
+
+    // Only 1 gap of 20px between the 2 visible children => (300 - 20) / 2 = 140px each
+    let .Some(b2) = lp_find_box(boxes, 2u32) else { assert(false); return }
+    let .Some(b5) = lp_find_box(boxes, 5u32) else { assert(false); return }
+    assert(lp_rect_eq(b2.content, 0.0, 0.0, 140.0, 50.0))
+    assert(lp_rect_eq(b5.content, 160.0, 0.0, 140.0, 50.0))
+}
+
+// --- Layout: FlexRow with flex_grow, padding, and gap ---
+
+test "layout FlexRow distributes remaining width proportionally by flex_grow with gap and padding" {
+    let nodes: [LayoutNodeInput; 4] = [
+        LayoutNodeInput {
+            id: 10u32
+            parent: -1i64
+            display: .FlexRow
+            width_px: 500.0
+            padding: Edges { top: 10.0, right: 10.0, bottom: 10.0, left: 10.0 }
+            gap_px: 10.0
+        }
+        LayoutNodeInput {
+            id: 11u32
+            parent: 10i64
+            display: .Block
+            width_px: 100.0
+            height_px: 40.0
+            flex_grow: 0.0
+        }
+        LayoutNodeInput {
+            id: 12u32
+            parent: 10i64
+            display: .Block
+            width_px: 0.0
+            height_px: 60.0
+            flex_grow: 1.0
+        }
+        LayoutNodeInput {
+            id: 13u32
+            parent: 10i64
+            display: .Block
+            width_px: 20.0
+            height_px: 30.0
+            flex_grow: 3.0
+        }
+    ]
+
+    // Container content width = 500; gaps = 2 * 10 = 20; base widths = 100 + 0 + 20 = 120
+    // Free width = 500 - 120 - 20 = 360; total_grow = 4
+    // Child 11: w = 100 at x = 10
+    // Child 12: w = 0 + 360 * (1/4) = 90 at x = 10 + 100 + 10 = 120
+    // Child 13: w = 20 + 360 * (3/4) = 290 at x = 120 + 90 + 10 = 220
+    // Container content height = max(40, 60, 30) = 60; padding_box = 520 x 80
+    let boxes: Vec<LayoutBox> = compute_layout(nodes, 800.0, 600.0)
+    assert(boxes.len() == 4u64)
+
+    let .Some(b10) = lp_find_box(boxes, 10u32) else { assert(false); return }
+    let .Some(b11) = lp_find_box(boxes, 11u32) else { assert(false); return }
+    let .Some(b12) = lp_find_box(boxes, 12u32) else { assert(false); return }
+    let .Some(b13) = lp_find_box(boxes, 13u32) else { assert(false); return }
+
+    assert(lp_rect_eq(b10.content, 10.0, 10.0, 500.0, 60.0))
+    assert(lp_rect_eq(b10.border_box, 0.0, 0.0, 520.0, 80.0))
+    assert(lp_rect_eq(b11.content, 10.0, 10.0, 100.0, 40.0))
+    assert(lp_rect_eq(b12.content, 120.0, 10.0, 90.0, 60.0))
+    assert(lp_rect_eq(b13.content, 220.0, 10.0, 290.0, 30.0))
+}
+
+// --- Layout: FlexCol with flex_grow, gap, and padding ---
+
+test "layout FlexCol distributes remaining height proportionally by flex_grow with gap and padding" {
+    let nodes: [LayoutNodeInput; 4] = [
+        LayoutNodeInput {
+            id: 20u32
+            parent: -1i64
+            display: .FlexCol
+            width_px: 200.0
+            height_px: 400.0
+            padding: Edges { top: 12.0, right: 8.0, bottom: 12.0, left: 8.0 }
+            gap_px: 10.0
+        }
+        LayoutNodeInput {
+            id: 21u32
+            parent: 20i64
+            display: .Block
+            height_px: 50.0
+            flex_grow: 0.0
+        }
+        LayoutNodeInput {
+            id: 22u32
+            parent: 20i64
+            display: .Block
+            height_px: 0.0
+            flex_grow: 1.0
+        }
+        LayoutNodeInput {
+            id: 23u32
+            parent: 20i64
+            display: .Block
+            height_px: 30.0
+            flex_grow: 2.0
+        }
+    ]
+
+    // Container content height = 400; gaps = 2 * 10 = 20; base heights = 50 + 0 + 30 = 80
+    // Free height = 400 - 80 - 20 = 300; total_grow = 3
+    // Child 21: h = 50 at y = 12
+    // Child 22: h = 0 + 300 * (1/3) = 100 at y = 12 + 50 + 10 = 72
+    // Child 23: h = 30 + 300 * (2/3) = 230 at y = 72 + 100 + 10 = 182
+    // All children stretch cross-axis width to container content_w = 200 at x = 8
+    let boxes: Vec<LayoutBox> = compute_layout(nodes, 800.0, 600.0)
+    assert(boxes.len() == 4u64)
+
+    let .Some(b21) = lp_find_box(boxes, 21u32) else { assert(false); return }
+    let .Some(b22) = lp_find_box(boxes, 22u32) else { assert(false); return }
+    let .Some(b23) = lp_find_box(boxes, 23u32) else { assert(false); return }
+
+    assert(lp_rect_eq(b21.content, 8.0, 12.0, 200.0, 50.0))
+    assert(lp_rect_eq(b22.content, 8.0, 72.0, 200.0, 100.0))
+    assert(lp_rect_eq(b23.content, 8.0, 182.0, 200.0, 230.0))
+}
+
+test "layout standalone LayoutInput with BoxStyle and FlexDir matches compute_layout" {
+    let parent_style: BoxStyle = BoxStyle {
+        display: .FlexRow
+        flex_dir: .Column
+        width_px: 150.0
+        height_px: 200.0
+        flex_grow: 0.0
+        gap_px: 0.0
+        margin: Edges.zero()
+        padding: Edges.zero()
+        border: Edges.zero()
+    }
+    let child_style_a: BoxStyle = BoxStyle {
+        flex_grow: 1.0
+        ..BoxStyle.default()
+    }
+    let child_style_b: BoxStyle = BoxStyle {
+        flex_grow: 1.0
+        ..BoxStyle.default()
+    }
+    let inputs: [LayoutInput; 3] = [
+        LayoutInput { id: 1u32, parent: -1i64, style: move parent_style, intrinsic_h: 0.0 }
+        LayoutInput { id: 2u32, parent: 1i64, style: move child_style_a, intrinsic_h: 0.0 }
+        LayoutInput { id: 3u32, parent: 1i64, style: move child_style_b, intrinsic_h: 0.0 }
+    ]
+
+    let boxes: Vec<LayoutBox> = compute_layout_from_inputs(inputs, 500.0, 500.0)
+    assert(boxes.len() == 3u64)
+    // FlexDir.Column resolved FlexRow -> FlexCol, splitting 200px evenly into 100 + 100
+    assert(lp_rect_eq(boxes[1u64].content, 0.0, 0.0, 150.0, 100.0))
+    assert(lp_rect_eq(boxes[2u64].content, 0.0, 100.0, 150.0, 100.0))
+}
+
+// --- Layout: Hit-testing topmost element & cycle safety ---
+
+test "hit_test_layout returns topmost last-painted node_id and -1 outside border_box" {
+    let nodes: [LayoutNodeInput; 3] = [
+        LayoutNodeInput {
+            id: 100u32
+            parent: -1i64
+            display: .Block
+            width_px: 200.0
+            height_px: 200.0
+            margin: Edges.all(20.0)
+            padding: Edges.all(10.0)
+        }
+        LayoutNodeInput {
+            id: 101u32
+            parent: 100i64
+            display: .Block
+            width_px: 80.0
+            height_px: 60.0
+        }
+        LayoutNodeInput {
+            id: 102u32
+            parent: 101i64
+            display: .Block
+            width_px: 40.0
+            height_px: 30.0
+        }
+    ]
+
+    // Parent border_box: (20, 20, 220, 220); content: (30, 30, 200, 200)
+    // Child 101 border_box: (30, 30, 80, 60)
+    // Grandchild 102 border_box: (30, 30, 40, 30)
+    let boxes: Vec<LayoutBox> = compute_layout(nodes, 600.0, 600.0)
+
+    // Inside grandchild 102 => topmost is 102
+    assert(hit_test_layout(boxes, 35.0, 35.0) == 102i64)
+    // Inside child 101 but outside 102 => topmost is 101
+    assert(hit_test_layout(boxes, 75.0, 50.0) == 101i64)
+    // Inside parent 100's padding/content outside 101 => 100
+    assert(hit_test_layout(boxes, 25.0, 25.0) == 100i64)
+    assert(hit_test_layout(boxes, 150.0, 150.0) == 100i64)
+    // Inside parent's outer margin (outside border_box) => -1
+    assert(hit_test_layout(boxes, 10.0, 10.0) == -1i64)
+    // Exact exclusive right/bottom edge of parent border_box (240, 240) => -1
+    assert(hit_test_layout(boxes, 240.0, 100.0) == -1i64)
+    assert(hit_test_layout(boxes, 100.0, 240.0) == -1i64)
+    // NaN coordinates => -1
+    assert(hit_test_layout(boxes, std.f64.NAN, 50.0) == -1i64)
+}
+
+test "layout handles cyclic parent pointers safely without hanging" {
+    let nodes: [LayoutNodeInput; 2] = [
+        LayoutNodeInput { id: 1u32, parent: 2i64, display: .Block, height_px: 20.0 }
+        LayoutNodeInput { id: 2u32, parent: 1i64, display: .Block, height_px: 20.0 }
+    ]
+    let boxes: Vec<LayoutBox> = compute_layout(nodes, 300.0, 300.0)
+    assert(boxes.is_empty())
+}
+
+// --- Paint: Display list & deterministic z-order sorting ---
+
+test "build_display_list and build_display_list_with_z sort deterministically and omit transparent boxes" {
+    let nodes: [LayoutNodeInput; 4] = [
+        LayoutNodeInput { id: 1u32, parent: -1i64, width_px: 100.0, height_px: 50.0 }
+        LayoutNodeInput { id: 2u32, parent: -1i64, width_px: 100.0, height_px: 50.0 }
+        LayoutNodeInput { id: 3u32, parent: -1i64, width_px: 100.0, height_px: 50.0 }
+        LayoutNodeInput { id: 4u32, parent: -1i64, width_px: 100.0, height_px: 50.0 }
+    ]
+    let boxes: Vec<LayoutBox> = compute_layout(nodes, 400.0, 400.0)
+    let colors: [u32; 4] = [0xFF0000FFu32, 0x00000000u32, 0x00FF00FFu32, 0x0000FFFFu32]
+
+    // Basic build_display_list omits transparent color (0) and preserves tree order
+    let basic: Vec<PaintCmd> = build_display_list(boxes, colors)
+    assert(basic.len() == 3u64)
+    assert(basic[0u64].op is .FillRect && basic[0u64].color_rgba == 0xFF0000FFu32)
+    assert(basic[1u64].color_rgba == 0x00FF00FFu32)
+    assert(basic[2u64].color_rgba == 0x0000FFFFu32)
+
+    // With explicit z-indices: z = [10, 0, -5, 10] => order: green(-5), red(10, orig 0), blue(10, orig 3)
+    let zs: [i32; 4] = [10i32, 0i32, -5i32, 10i32]
+    let sorted: Vec<PaintCmd> = build_display_list_with_z(boxes, colors, zs)
+    assert(sorted.len() == 3u64)
+    assert(sorted[0u64].color_rgba == 0x00FF00FFu32 && sorted[0u64].z_index == -5i32)
+    assert(sorted[1u64].color_rgba == 0xFF0000FFu32 && sorted[1u64].z_index == 10i32)
+    assert(sorted[2u64].color_rgba == 0x0000FFFFu32 && sorted[2u64].z_index == 10i32)
+}
+
+// --- Paint: Viewport culling & 256x256 tile binning accuracy ---
+
+test "bin_into_tiles culls offscreen commands and assigns visible commands only to intersected 256x256 tiles" {
+    let cmds: [PaintCmd; 8] = [
+        // 0: Strictly inside tile (0, 0) touching exact right/bottom boundary 256.0
+        PaintCmd {
+            op: .FillRect
+            rect: Rect { x: 0.0, y: 0.0, w: 256.0, h: 256.0 }
+            color_rgba: 0x111111FFu32
+            text: ""
+            z_index: 0i32
+        }
+        // 1: Completely offscreen to the left (x + w == 0.0)
+        PaintCmd {
+            op: .FillRect
+            rect: Rect { x: -100.0, y: 10.0, w: 100.0, h: 50.0 }
+            color_rgba: 0x222222FFu32
+            text: ""
+            z_index: 0i32
+        }
+        // 2: Completely offscreen to the right (x == 768.0 == viewport_w)
+        PaintCmd {
+            op: .FillRect
+            rect: Rect { x: 768.0, y: 10.0, w: 50.0, h: 50.0 }
+            color_rgba: 0x333333FFu32
+            text: ""
+            z_index: 0i32
+        }
+        // 3: Completely offscreen below viewport (y > 512.0)
+        PaintCmd {
+            op: .DrawText
+            rect: Rect { x: 20.0, y: 600.0, w: 120.0, h: 20.0 }
+            color_rgba: 0x444444FFu32
+            text: "hidden"
+            z_index: 0i32
+        }
+        // 4: Crosses boundary of 4 tiles: (0,0), (1,0), (0,1), (1,1)
+        PaintCmd {
+            op: .StrokeRect
+            rect: Rect { x: 240.0, y: 240.0, w: 40.0, h: 40.0 }
+            color_rgba: 0x555555FFu32
+            text: ""
+            z_index: 1i32
+        }
+        // 5: Partially offscreen top-right, only intersects tile (2, 0)
+        PaintCmd {
+            op: .DrawText
+            rect: Rect { x: 700.0, y: -10.0, w: 200.0, h: 40.0 }
+            color_rgba: 0x666666FFu32
+            text: "edge"
+            z_index: 2i32
+        }
+        // 6: PushClip inside tile (2, 1)
+        PaintCmd {
+            op: .PushClip
+            rect: Rect { x: 520.0, y: 300.0, w: 100.0, h: 100.0 }
+            color_rgba: 0u32
+            text: ""
+            z_index: 3i32
+        }
+        // 7: Matching PopClip (empty rect inherits PushClip tiles)
+        PaintCmd {
+            op: .PopClip
+            rect: Rect.zero()
+            color_rgba: 0u32
+            text: ""
+            z_index: 3i32
+        }
+    ]
+
+    // Viewport 768 x 512 with tile_size 256 => 3 cols x 2 rows = 6 tiles
+    let tiles: Vec<TileBucket> = bin_into_tiles(cmds, 768.0, 512.0, DEFAULT_TILE_SIZE)
+    assert(tiles.len() == 6u64)
+
+    let .Some(i00) = lp_find_tile(tiles, 0u32, 0u32) else { assert(false); return }
+    let .Some(i10) = lp_find_tile(tiles, 1u32, 0u32) else { assert(false); return }
+    let .Some(i20) = lp_find_tile(tiles, 2u32, 0u32) else { assert(false); return }
+    let .Some(i01) = lp_find_tile(tiles, 0u32, 1u32) else { assert(false); return }
+    let .Some(i11) = lp_find_tile(tiles, 1u32, 1u32) else { assert(false); return }
+    let .Some(i21) = lp_find_tile(tiles, 2u32, 1u32) else { assert(false); return }
+
+    // Tile (0,0): cmds [0, 4] (cmd 0 does NOT leak into (1,0) or (0,1); cmds 1,2,3 culled)
+    assert(tiles[i00].cmd_indices.len() == 2u64)
+    assert(tiles[i00].cmd_indices[0u64] == 0u32 && tiles[i00].cmd_indices[1u64] == 4u32)
+
+    // Tile (1,0): cmds [4]
+    assert(tiles[i10].cmd_indices.len() == 1u64 && tiles[i10].cmd_indices[0u64] == 4u32)
+
+    // Tile (2,0): cmds [5]
+    assert(tiles[i20].cmd_indices.len() == 1u64 && tiles[i20].cmd_indices[0u64] == 5u32)
+
+    // Tile (0,1): cmds [4]
+    assert(tiles[i01].cmd_indices.len() == 1u64 && tiles[i01].cmd_indices[0u64] == 4u32)
+
+    // Tile (1,1): cmds [4]
+    assert(tiles[i11].cmd_indices.len() == 1u64 && tiles[i11].cmd_indices[0u64] == 4u32)
+
+    // Tile (2,1): cmds [6, 7] (PushClip + PopClip paired accurately)
+    assert(tiles[i21].cmd_indices.len() == 2u64)
+    assert(tiles[i21].cmd_indices[0u64] == 6u32 && tiles[i21].cmd_indices[1u64] == 7u32)
+
+    // Verify TileKey helper matches coordinates
+    let key21: TileKey = tiles[i21].key()
+    assert(key21 == TileKey { tx: 2u32, ty: 1u32 })
+}
+
+// --- Paint: Incremental dirty-rect tile invalidation ---
+
+test "mark_dirty_tiles invalidates only intersected tiles and supports incremental repaint" {
+    let empty_cmds: [PaintCmd; 0] = []
+    // Viewport 1024 x 768 with 256x256 tiles => 4 x 3 = 12 tiles
+    let tiles: Vec<TileBucket> = bin_into_tiles(empty_cmds, 1024.0, 768.0, 256u32)
+    assert(tiles.len() == 12u64)
+
+    // Offscreen dirty rect invalidates 0 tiles
+    let d0: u32 = mark_dirty_tiles(mut tiles, Rect { x: 1200.0, y: 10.0, w: 50.0, h: 50.0 }, 256u32)
+    assert(d0 == 0u32)
+
+    // Empty dirty rect invalidates 0 tiles
+    let d_empty: u32 = mark_dirty_tiles(mut tiles, Rect { x: 10.0, y: 10.0, w: 0.0, h: 50.0 }, 256u32)
+    assert(d_empty == 0u32)
+
+    // Single-tile dirty rect inside tile (1, 0)
+    let d1: u32 = mark_dirty_tiles(mut tiles, Rect { x: 260.0, y: 16.0, w: 80.0, h: 40.0 }, 256u32)
+    assert(d1 == 1u32)
+    let .Some(t10) = lp_find_tile(tiles, 1u32, 0u32) else { assert(false); return }
+    let .Some(t00) = lp_find_tile(tiles, 0u32, 0u32) else { assert(false); return }
+    assert(tiles[t10].dirty)
+    assert(!tiles[t00].dirty)
+
+    // Overlapping rect across 4 tiles (0,0), (1,0), (0,1), (1,1) => 4 total dirty tiles (no double count)
+    let d4: u32 = mark_dirty_tiles(mut tiles, Rect { x: 250.0, y: 250.0, w: 20.0, h: 20.0 }, 256u32)
+    assert(d4 == 4u32)
+
+    // Adding a disjoint dirty rect in tile (3, 2) brings total to 5
+    let d5: u32 = mark_dirty_tiles(mut tiles, Rect { x: 900.0, y: 600.0, w: 30.0, h: 30.0 }, 256u32)
+    assert(d5 == 5u32)
+
+    // Clear after rasterization and verify exact tile boundary [0, 256) x [0, 256) marks only 1 tile
+    clear_dirty_tiles(mut tiles)
+    let d_exact: u32 = mark_dirty_tiles(mut tiles, Rect { x: 0.0, y: 0.0, w: 256.0, h: 256.0 }, 256u32)
+    assert(d_exact == 1u32)
+    assert(tiles[t00].dirty)
+    assert(!tiles[t10].dirty)
+}
+
+// --- End-to-End: Nested Holy-Grail Page Layout -> Hit-Test -> Display List -> Tiling -> Dirty Repaint ---
+
+test "end-to-end nested FlexCol + FlexRow page layout, hit-test, display list, tiling, and incremental dirty repaint" {
+    // Root FlexCol auto-fills viewport_h = 512, viewport_w = 512:
+    //   Header (id=2): h=64
+    //   Body FlexRow (id=3, flex_grow=1, gap=16): gets h = 512 - 64 - 48 = 400
+    //     Sidebar (id=4): w=120, stretches h=400
+    //     Main (id=5, flex_grow=1): gets w = 512 - 120 - 16 = 376, stretches h=400
+    //   Footer (id=6): h=48 at y=464
+    let nodes: [LayoutNodeInput; 6] = [
+        LayoutNodeInput { id: 1u32, parent: -1i64, display: .FlexCol }
+        LayoutNodeInput { id: 2u32, parent: 1i64, display: .Block, height_px: 64.0 }
+        LayoutNodeInput { id: 3u32, parent: 1i64, display: .FlexRow, flex_grow: 1.0, gap_px: 16.0 }
+        LayoutNodeInput { id: 4u32, parent: 3i64, display: .Block, width_px: 120.0 }
+        LayoutNodeInput { id: 5u32, parent: 3i64, display: .Block, flex_grow: 1.0 }
+        LayoutNodeInput { id: 6u32, parent: 1i64, display: .Block, height_px: 48.0 }
+    ]
+
+    let boxes: Vec<LayoutBox> = compute_layout(nodes, 512.0, 512.0)
+    assert(boxes.len() == 6u64)
+
+    let .Some(body) = lp_find_box(boxes, 3u32) else { assert(false); return }
+    let .Some(sidebar) = lp_find_box(boxes, 4u32) else { assert(false); return }
+    let .Some(main_pane) = lp_find_box(boxes, 5u32) else { assert(false); return }
+    let .Some(footer) = lp_find_box(boxes, 6u32) else { assert(false); return }
+
+    assert(lp_rect_eq(body.content, 0.0, 64.0, 512.0, 400.0))
+    assert(lp_rect_eq(sidebar.content, 0.0, 64.0, 120.0, 400.0))
+    assert(lp_rect_eq(main_pane.content, 136.0, 64.0, 376.0, 400.0))
+    assert(lp_rect_eq(footer.content, 0.0, 464.0, 512.0, 48.0))
+
+    // Hit-test each region
+    assert(hit_test_layout(boxes, 50.0, 20.0) == 2i64)    // Header
+    assert(hit_test_layout(boxes, 50.0, 200.0) == 4i64)   // Sidebar
+    assert(hit_test_layout(boxes, 128.0, 200.0) == 3i64)  // Gap between Sidebar & Main hits Body
+    assert(hit_test_layout(boxes, 300.0, 200.0) == 5i64)  // Main
+    assert(hit_test_layout(boxes, 300.0, 490.0) == 6i64)  // Footer
+
+    // Paint & tile into 2x2 grid of 256x256 tiles
+    let colors: [u32; 6] = [
+        0x101010FFu32
+        0x222244FFu32
+        0x181818FFu32
+        0x334455FFu32
+        0xFFFFFFFFu32
+        0x222222FFu32
+    ]
+    let cmds: Vec<PaintCmd> = build_display_list(boxes, colors)
+    assert(cmds.len() == 6u64)
+
+    let tiles: Vec<TileBucket> = bin_into_tiles(cmds, 512.0, 512.0, 256u32)
+    assert(tiles.len() == 4u64)
+
+    // Sidebar (x in [0, 120), y in [64, 464)) is ONLY in left column tiles (0,0) and (0,1),
+    // NOT in right column tiles (1,0) or (1,1). Sidebar is cmd index 3.
+    let .Some(t00) = lp_find_tile(tiles, 0u32, 0u32) else { assert(false); return }
+    let .Some(t10) = lp_find_tile(tiles, 1u32, 0u32) else { assert(false); return }
+    let .Some(t01) = lp_find_tile(tiles, 0u32, 1u32) else { assert(false); return }
+    let .Some(t11) = lp_find_tile(tiles, 1u32, 1u32) else { assert(false); return }
+
+    assert(tiles[t00].cmd_indices.contains(3u32))
+    assert(tiles[t01].cmd_indices.contains(3u32))
+    assert(!tiles[t10].cmd_indices.contains(3u32))
+    assert(!tiles[t11].cmd_indices.contains(3u32))
+
+    // Footer (y in [464, 512), cmd index 5) is ONLY in bottom row tiles (0,1) and (1,1)
+    assert(!tiles[t00].cmd_indices.contains(5u32))
+    assert(!tiles[t10].cmd_indices.contains(5u32))
+    assert(tiles[t01].cmd_indices.contains(5u32))
+    assert(tiles[t11].cmd_indices.contains(5u32))
+
+    // Mutating only the Footer invalidates exactly 2 bottom tiles (not the top row!)
+    let dirty_n: u32 = mark_dirty_tiles(mut tiles, footer.border_box, 256u32)
+    assert(dirty_n == 2u32)
+    assert(!tiles[t00].dirty && !tiles[t10].dirty)
+    assert(tiles[t01].dirty && tiles[t11].dirty)
+}
+
+test "bin_into_tiles and mark_dirty_tiles handle zero tile_size and invalid viewports safely" {
+    let cmds: [PaintCmd; 1] = [
+        PaintCmd {
+            op: .FillRect
+            rect: Rect { x: 0.0, y: 0.0, w: 100.0, h: 100.0 }
+            color_rgba: 0xFFFFFFFFu32
+            text: ""
+            z_index: 0i32
+        }
+    ]
+    assert(bin_into_tiles(cmds, 512.0, 512.0, 0u32).is_empty())
+    assert(bin_into_tiles(cmds, 0.0, 512.0, 256u32).is_empty())
+    assert(bin_into_tiles(cmds, -100.0, 512.0, 256u32).is_empty())
+    assert(bin_into_tiles(cmds, std.f64.NAN, 512.0, 256u32).is_empty())
+
+    let tiles: Vec<TileBucket> = bin_into_tiles(cmds, 256.0, 256.0, 256u32)
+    assert(mark_dirty_tiles(mut tiles, Rect { x: 0.0, y: 0.0, w: 50.0, h: 50.0 }, 0u32) == 0u32)
+}

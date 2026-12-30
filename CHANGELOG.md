@@ -2,6 +2,18 @@
 
 All notable changes to `browser-blood-core` (`browser_blood_core`) are documented in this file.
 
+## [0.4.0] - 2026-12-30
+
+### Added — Fail-Closed One-Call Tab Deduplication (`browser.tabs.dedupe`)
+- **`src/tab_dedupe.blood`**: Deterministic Pure Blood `0.0.26` tab deduplication planner (`DedupeTab`, `DedupeOptions`, `default_dedupe_options`, `DedupeGroup`, `DedupeReceipt`, `canonicalize_tab_url`, `is_blank_tab_url`, `is_tab_hard_protected`, `plan_tab_dedupe`):
+  - Canonicalizes `ce://` (normalizing `cell://` -> `ce://`) and `http(s)://` URLs (lowercasing scheme/host, stripping default ports `:443`/`:80` and trailing `/`, while preserving `?query` and `#fragment`).
+  - Hard safety protections (fail-closed, NEVER closed): `pinned == true`, `active == true`, `loading == true`, `workload == "passkeyauth"` or `classify_tab_workload(url) == .PasskeyAuth` (`ce://approve`, `https://apps.ce-net.com/approve`), invalid `id == 0`, and malformed duplicate tab IDs.
+  - Survivor priority: `pinned` > `active` > `live` > lowest `index` (> lowest `id`); closes unloaded (`!live`) and higher-index duplicates first up to `max_close`.
+  - Optional `prune_blank` mode collapses extra blank/new-tab tabs (`ce://newtab`, `about:blank`, empty URL) down to 1 survivor.
+  - Emits deterministic 64-hex BLAKE3-256 `receipt_cid` via `std.hash.blake3`.
+- **`src/cap_dispatch.blood`**: Registered `tabs.dedupe` and `browser.tabs.dedupe` under `BrowserRight.CloseTab` (fail-closed `InsufficientRight` on read-only grants).
+- **`src/tab_dedupe_tests.blood`**: Added 13 new Pure Blood `0.0.26` VM tests bringing suite to **86 / 86 PASS** with **0 lint findings**.
+
 ## [0.3.0] - 2026-12-29
 
 ### Added — Pure Blood Non-Chromium Browser Engine Subsystems

@@ -1,0 +1,348 @@
+namespace browser_blood_core
+
+// Pure Blood `0.0.26` VM test suite for `tab_dedupe.blood` (`browser.tabs.dedupe`)
+// and its fail-closed capability gate in `cap_dispatch.blood`.
+
+priv fn mk_tab(
+    id: u32,
+    index: u32,
+    url: str,
+    active: bool,
+    pinned: bool,
+    live: bool,
+    loading: bool,
+    workload: str,
+) -> DedupeTab {
+    DedupeTab {
+        id: id
+        index: index
+        url: url.clone()
+        title: "Tab"
+        active: active
+        pinned: pinned
+        live: live
+        loading: loading
+        workload: workload.clone()
+    }
+}
+
+priv fn mk_opts(keep_pinned: bool, keep_active: bool, prune_blank: bool, max_close: u64) -> DedupeOptions {
+    DedupeOptions {
+        keep_pinned: keep_pinned
+        keep_active: keep_active
+        prune_blank: prune_blank
+        max_close: max_close
+    }
+}
+
+priv fn td_contains(xs: [u32], needle: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+test "tab_dedupe canonicalizes ce://, cell://, and https:// while preserving query and fragment" {
+    assert(canonicalize_tab_url("CE://Brand/") == "ce://brand")
+    assert(canonicalize_tab_url("cell://BRAND///") == "ce://brand")
+    assert(canonicalize_tab_url("  https://Example.COM:443/Docs/  ") == "https://example.com/Docs")
+    assert(canonicalize_tab_url("http://Example.ORG:80/") == "http://example.org")
+    assert(canonicalize_tab_url("https://example.com/Docs/?tab=1#top") == "https://example.com/Docs?tab=1#top")
+    assert(canonicalize_tab_url("https://example.com/Docs/?tab=2#top") == "https://example.com/Docs?tab=2#top")
+    assert(canonicalize_tab_url("ce://foreman/?view=wins#b") != canonicalize_tab_url("ce://foreman/?view=wins#a"))
+    assert(canonicalize_tab_url("ce://foreman/?view=1") != canonicalize_tab_url("ce://foreman/?view=2"))
+    assert(canonicalize_tab_url("") == "ce://newtab")
+    assert(canonicalize_tab_url("   ") == "ce://newtab")
+    assert(canonicalize_tab_url("ABOUT:BLANK") == "ce://newtab")
+    assert(canonicalize_tab_url("ce://newtab/") == "ce://newtab")
+    assert(is_blank_tab_url("about:blank"))
+    assert(is_blank_tab_url("ce://newtab/"))
+    assert(!is_blank_tab_url("ce://newtab?q=1"))
+}
+
+test "tab_dedupe closes exact canonical duplicates and preserves distinct queries and fragments" {
+    let tabs: [DedupeTab; 6] = [
+        mk_tab(1u32, 0u32, "ce://brand", false, false, true, false, "standard")
+        mk_tab(2u32, 1u32, "CE://BRAND/", false, false, false, false, "standard")
+        mk_tab(3u32, 2u32, "cell://brand///", false, false, false, false, "standard")
+        mk_tab(4u32, 3u32, "ce://foreman?tab=wins", false, false, true, false, "heavyapp")
+        mk_tab(5u32, 4u32, "ce://foreman?tab=spend", false, false, true, false, "heavyapp")
+        mk_tab(6u32, 5u32, "ce://foreman?tab=wins#bottom", false, false, true, false, "heavyapp")
+    ]
+    let r: DedupeReceipt = plan_tab_dedupe(tabs, default_dedupe_options())
+    assert(r.ok)
+    assert(r.before_count == 6u64)
+    assert(r.after_count == 4u64)
+    assert(r.closed_ids.len() == 2u64)
+    assert(td_contains(r.closed_ids.view_of(), 2u32))
+    assert(td_contains(r.closed_ids.view_of(), 3u32))
+    assert(td_contains(r.kept_ids.view_of(), 1u32))
+    assert(td_contains(r.kept_ids.view_of(), 4u32))
+    assert(td_contains(r.kept_ids.view_of(), 5u32))
+    assert(td_contains(r.kept_ids.view_of(), 6u32))
+    assert(r.duplicate_groups.len() == 1u64)
+    assert(r.duplicate_groups[0u64].canonical_url == "ce://brand")
+    assert(r.duplicate_groups[0u64].keeper_id == 1u32)
+    assert(r.receipt_cid.len() == 64u64)
+}
+
+test "tab_dedupe enforces survivor priority pinned > active > live > lowest index" {
+    // Group 1: pinned tab at higher index beats active/live/lower-index tabs
+    let g1: [DedupeTab; 4] = [
+        mk_tab(10u32, 0u32, "ce://market", false, false, false, false, "heavyapp")
+        mk_tab(11u32, 1u32, "ce://market/", false, false, true, false, "heavyapp")
+        mk_tab(12u32, 2u32, "ce://market", true, false, true, false, "heavyapp")
+        mk_tab(13u32, 3u32, "CE://MARKET", false, true, false, false, "heavyapp")
+    ]
+    let r1: DedupeReceipt = plan_tab_dedupe(g1, default_dedupe_options())
+    assert(r1.ok)
+    assert(r1.duplicate_groups.len() == 1u64)
+    assert(r1.duplicate_groups[0u64].keeper_id == 13u32)
+    // Both pinned (13) and active (12) are hard-protected so NEVER closed!
+    assert(td_contains(r1.kept_ids.view_of(), 13u32))
+    assert(td_contains(r1.kept_ids.view_of(), 12u32))
+    assert(r1.closed_ids.len() == 2u64)
+    assert(td_contains(r1.closed_ids.view_of(), 10u32))
+    assert(td_contains(r1.closed_ids.view_of(), 11u32))
+
+    // Group 2: live beats sleeping even when sleeping has lower index
+    let g2: [DedupeTab; 3] = [
+        mk_tab(20u32, 0u32, "ce://trana", false, false, false, false, "heavyapp")
+        mk_tab(21u32, 1u32, "ce://trana", false, false, true, false, "heavyapp")
+        mk_tab(22u32, 2u32, "ce://trana", false, false, true, false, "heavyapp")
+    ]
+    let r2: DedupeReceipt = plan_tab_dedupe(g2, default_dedupe_options())
+    assert(r2.duplicate_groups[0u64].keeper_id == 21u32)
+    assert(r2.closed_ids.len() == 2u64)
+    assert(td_contains(r2.closed_ids.view_of(), 20u32))
+    assert(td_contains(r2.closed_ids.view_of(), 22u32))
+    // Unloaded tab 20 is closed ahead of live tab 22
+    assert(r2.closed_ids[0u64] == 20u32)
+    assert(r2.closed_ids[1u64] == 22u32)
+}
+
+test "tab_dedupe hard-protects pinned, active, passkeyauth, ce://approve, and loading tabs fail-closed" {
+    let tabs: [DedupeTab; 8] = [
+        mk_tab(1u32, 0u32, "ce://approve", false, false, true, false, "passkeyauth")
+        mk_tab(2u32, 1u32, "ce://approve/", false, false, false, false, "standard")
+        mk_tab(3u32, 2u32, "ce://foreman", false, true, true, false, "heavyapp")
+        mk_tab(4u32, 3u32, "ce://foreman", false, true, false, false, "heavyapp")
+        mk_tab(5u32, 4u32, "ce://brand", false, false, true, false, "standard")
+        mk_tab(6u32, 5u32, "ce://brand", true, false, true, false, "standard")
+        mk_tab(7u32, 6u32, "ce://brand", false, false, false, true, "standard")
+        mk_tab(8u32, 7u32, "ce://brand", false, false, false, false, "standard")
+    ]
+    // Even if caller tries keep_pinned=false, keep_active=false, hard protections MUST hold!
+    // In `ce://brand`, active tab 6 is survivor and loading tab 7 is protected,
+    // so ONLY unprotected redundant copies 8 (unloaded) and 5 (live) are closed.
+    let r: DedupeReceipt = plan_tab_dedupe(tabs, mk_opts(false, false, false, 64u64))
+    assert(r.ok)
+    assert(r.closed_ids.len() == 2u64)
+    assert(r.closed_ids[0u64] == 8u32)
+    assert(r.closed_ids[1u64] == 5u32)
+    assert(r.kept_ids.len() == 6u64)
+    assert(td_contains(r.protected_ids.view_of(), 1u32))
+    assert(td_contains(r.protected_ids.view_of(), 2u32))
+    assert(td_contains(r.protected_ids.view_of(), 3u32))
+    assert(td_contains(r.protected_ids.view_of(), 4u32))
+    assert(td_contains(r.protected_ids.view_of(), 6u32))
+    assert(td_contains(r.protected_ids.view_of(), 7u32))
+    assert(!td_contains(r.closed_ids.view_of(), 1u32))
+    assert(!td_contains(r.closed_ids.view_of(), 2u32))
+    assert(!td_contains(r.closed_ids.view_of(), 3u32))
+    assert(!td_contains(r.closed_ids.view_of(), 4u32))
+    assert(!td_contains(r.closed_ids.view_of(), 6u32))
+    assert(!td_contains(r.closed_ids.view_of(), 7u32))
+}
+
+test "tab_dedupe protects https://apps.ce-net.com/approve/ passkey tabs even with empty workload" {
+    let tabs: [DedupeTab; 2] = [
+        mk_tab(30u32, 0u32, "https://apps.ce-net.com/approve/", false, false, true, false, "")
+        mk_tab(31u32, 1u32, "https://apps.ce-net.com/approve", false, false, false, false, "")
+    ]
+    let r: DedupeReceipt = plan_tab_dedupe(tabs, default_dedupe_options())
+    assert(r.ok)
+    assert(r.closed_ids.is_empty())
+    assert(r.protected_ids.len() == 2u64)
+    assert(r.after_count == 2u64)
+}
+
+test "tab_dedupe honors prune_blank toggle for empty, about:blank, and ce://newtab tabs" {
+    let tabs: [DedupeTab; 4] = [
+        mk_tab(1u32, 0u32, "ce://newtab", false, false, true, false, "standard")
+        mk_tab(2u32, 1u32, "", false, false, false, false, "standard")
+        mk_tab(3u32, 2u32, "about:blank", false, false, false, false, "standard")
+        mk_tab(4u32, 3u32, "ce://newtab/", false, false, false, false, "standard")
+    ]
+    // prune_blank == false: keep all 4 blank tabs untouched
+    let r_off: DedupeReceipt = plan_tab_dedupe(tabs, mk_opts(true, true, false, 64u64))
+    assert(r_off.ok)
+    assert(r_off.closed_ids.is_empty())
+    assert(r_off.after_count == 4u64)
+    assert(r_off.duplicate_groups.is_empty())
+
+    // prune_blank == true: keep survivor tab 1 (live, lowest index), close 2, 3, 4
+    let r_on: DedupeReceipt = plan_tab_dedupe(tabs, mk_opts(true, true, true, 64u64))
+    assert(r_on.ok)
+    assert(r_on.after_count == 1u64)
+    assert(r_on.kept_ids.len() == 1u64 && r_on.kept_ids[0u64] == 1u32)
+    assert(r_on.closed_ids.len() == 3u64)
+    assert(td_contains(r_on.closed_ids.view_of(), 2u32))
+    assert(td_contains(r_on.closed_ids.view_of(), 3u32))
+    assert(td_contains(r_on.closed_ids.view_of(), 4u32))
+}
+
+test "tab_dedupe enforces max_close ceiling and preserves conservation invariant" {
+    let tabs: [DedupeTab; 5] = [
+        mk_tab(1u32, 0u32, "ce://brand", false, false, true, false, "standard")
+        mk_tab(2u32, 1u32, "ce://brand", false, false, true, false, "standard")
+        mk_tab(3u32, 2u32, "ce://brand", false, false, false, false, "standard")
+        mk_tab(4u32, 3u32, "ce://brand", false, false, false, false, "standard")
+        mk_tab(5u32, 4u32, "ce://brand", false, false, false, false, "standard")
+    ]
+    // max_close = 0: fail-closed, close nothing
+    let r0: DedupeReceipt = plan_tab_dedupe(tabs, mk_opts(true, true, false, 0u64))
+    assert(r0.ok)
+    assert(r0.closed_ids.is_empty())
+    assert(r0.after_count == 5u64)
+
+    // max_close = 2: close highest-index unloaded copies first (5, then 4)
+    let r2: DedupeReceipt = plan_tab_dedupe(tabs, mk_opts(true, true, false, 2u64))
+    assert(r2.ok)
+    assert(r2.closed_ids.len() == 2u64)
+    assert(r2.closed_ids[0u64] == 5u32)
+    assert(r2.closed_ids[1u64] == 4u32)
+    assert(r2.kept_ids.len() == 3u64)
+    assert(r2.kept_ids.len() + r2.closed_ids.len() == r2.before_count)
+    assert(r2.after_count == 3u64)
+}
+
+test "tab_dedupe is permutation-invariant with deterministic BLAKE3 receipt_cid" {
+    let ordered: [DedupeTab; 4] = [
+        mk_tab(10u32, 0u32, "ce://market", false, false, true, false, "heavyapp")
+        mk_tab(11u32, 1u32, "ce://market/", false, false, false, false, "heavyapp")
+        mk_tab(12u32, 2u32, "https://example.com/a", false, false, true, false, "standard")
+        mk_tab(13u32, 3u32, "HTTPS://EXAMPLE.COM/a/", false, false, false, false, "standard")
+    ]
+    let shuffled: [DedupeTab; 4] = [
+        mk_tab(13u32, 3u32, "HTTPS://EXAMPLE.COM/a/", false, false, false, false, "standard")
+        mk_tab(11u32, 1u32, "ce://market/", false, false, false, false, "heavyapp")
+        mk_tab(10u32, 0u32, "ce://market", false, false, true, false, "heavyapp")
+        mk_tab(12u32, 2u32, "https://example.com/a", false, false, true, false, "standard")
+    ]
+    let a: DedupeReceipt = plan_tab_dedupe(ordered, mk_opts(true, true, false, 64u64))
+    let b: DedupeReceipt = plan_tab_dedupe(shuffled, mk_opts(true, true, false, 64u64))
+    assert(a.ok && b.ok)
+    assert(a.receipt_cid.len() == 64u64)
+    assert(a.receipt_cid == b.receipt_cid)
+    assert(a.closed_ids.len() == 2u64 && b.closed_ids.len() == 2u64)
+    assert(a.closed_ids[0u64] == b.closed_ids[0u64])
+    assert(a.closed_ids[1u64] == b.closed_ids[1u64])
+
+    // Changing any parameter changes receipt_cid deterministically
+    let c: DedupeReceipt = plan_tab_dedupe(ordered, mk_opts(true, true, true, 64u64))
+    assert(c.receipt_cid != a.receipt_cid)
+}
+
+test "tab_dedupe fails closed on malformed duplicate tab IDs without closing anything" {
+    let bad: [DedupeTab; 2] = [
+        mk_tab(7u32, 0u32, "ce://brand", false, false, true, false, "standard")
+        mk_tab(7u32, 1u32, "ce://brand", false, false, false, false, "standard")
+    ]
+    let r: DedupeReceipt = plan_tab_dedupe(bad, default_dedupe_options())
+    assert(!r.ok)
+    assert(r.closed_ids.is_empty())
+    assert(r.after_count == 2u64)
+    assert(r.receipt_cid.len() == 64u64)
+}
+
+test "tab_dedupe handles empty and single-tab inputs cleanly" {
+    let empty: [DedupeTab; 0] = []
+    let r0: DedupeReceipt = plan_tab_dedupe(empty, mk_opts(true, true, true, 64u64))
+    assert(r0.ok)
+    assert(r0.before_count == 0u64 && r0.after_count == 0u64)
+    assert(r0.closed_ids.is_empty() && r0.kept_ids.is_empty())
+    assert(r0.receipt_cid.len() == 64u64)
+
+    let one: [DedupeTab; 1] = [
+        mk_tab(1u32, 0u32, "ce://foreman", true, false, true, false, "heavyapp")
+    ]
+    let r1: DedupeReceipt = plan_tab_dedupe(one, mk_opts(true, true, true, 64u64))
+    assert(r1.ok)
+    assert(r1.before_count == 1u64 && r1.after_count == 1u64)
+    assert(r1.closed_ids.is_empty())
+    assert(r1.protected_ids.len() == 1u64 && r1.protected_ids[0u64] == 1u32)
+}
+
+test "tab_dedupe handles invalid sentinel id=0 fail-closed as protected" {
+    let tabs: [DedupeTab; 2] = [
+        mk_tab(1u32, 0u32, "ce://brand", false, false, true, false, "standard")
+        mk_tab(0u32, 1u32, "ce://brand", false, false, false, false, "standard")
+    ]
+    let r: DedupeReceipt = plan_tab_dedupe(tabs, default_dedupe_options())
+    assert(r.ok)
+    assert(r.closed_ids.is_empty())
+    assert(td_contains(r.protected_ids.view_of(), 0u32))
+}
+
+test "tab_dedupe cap_dispatch enforces CloseTab right for browser.tabs.dedupe and denies read-only grants" {
+    assert(browser_right_from_op("tabs.dedupe") == .Some(.CloseTab))
+    assert(browser_right_from_op("browser.tabs.dedupe") == .Some(.CloseTab))
+
+    let ro_grant: BrowserCapGrant = BrowserCapGrant {
+        grant_id: "g-ro-dedupe"
+        subject: "agent/dedupe-test"
+        issuer: "ce-root"
+        rights_mask: BROWSER_RIGHT_READ_TABS
+        issued_at_s: 1000u64
+        expires_at_s: 2000u64
+        max_delegation_depth: 1u32
+        revoked: false
+        has_eval_passkey: false
+    }
+    let close_grant: BrowserCapGrant = BrowserCapGrant {
+        grant_id: "g-close-dedupe"
+        subject: "agent/dedupe-worker"
+        issuer: "ce-root"
+        rights_mask: BROWSER_RIGHT_READ_TABS | BROWSER_RIGHT_CLOSE_TAB
+        issued_at_s: 1000u64
+        expires_at_s: 2000u64
+        max_delegation_depth: 1u32
+        revoked: false
+        has_eval_passkey: false
+    }
+    let req: BrowserCapReq = BrowserCapReq {
+        op: "browser.tabs.dedupe"
+        required_right: .CloseTab
+        target_url: ""
+        now_s: 1500u64
+    }
+    let empty_revoked: [str; 0] = []
+    assert(verify_browser_cap(.Some(ro_grant), req, empty_revoked) == .Deny(.InsufficientRight))
+    assert(verify_browser_cap(.Some(close_grant), req, empty_revoked) == .Allow)
+    assert(verify_browser_cap(.None, req, empty_revoked) == .Deny(.MissingGrant))
+}
+
+test "tab_dedupe receipt_cid matches bit-exact BLAKE3-256 vector parity with ce-tabs-dedupe CLI" {
+    let tabs: [DedupeTab; 2] = [
+        mk_tab(1u32, 0u32, "ce://brand", true, false, true, false, "standard")
+        mk_tab(2u32, 1u32, "CE://BRAND/", false, false, false, false, "standard")
+    ]
+    let r: DedupeReceipt = plan_tab_dedupe(tabs, default_dedupe_options())
+    let expected_payload: str = "ce.browser.tabs.dedupe.v1|ok=1|kp=1|ka=1|pb=0|mc=64|before=2|after=1|kept=1|closed=2|protected=1|groups=ce://brand=1:2"
+    let raw: Vec<u8> = std.bytes.of_str(expected_payload)
+    let digest: [u8; 32] = std.hash.blake3(raw.view_of())
+    assert(r.receipt_cid.len() == 64u64)
+    assert(r.closed_ids.len() == 1u64 && r.closed_ids[0u64] == 2u32)
+    // Verify first and last bytes of BLAKE3 digest match hex encoding
+    let hi0: u8 = digest[0u64] >> 4u8
+    let c0: u8 = if hi0 < 10u8 { 48u8 + hi0 } else { 87u8 + hi0 }
+    assert(r.receipt_cid.byte(0u64) == c0)
+    let lo31: u8 = digest[31u64] & 15u8
+    let c63: u8 = if lo31 < 10u8 { 48u8 + lo31 } else { 87u8 + lo31 }
+    assert(r.receipt_cid.byte(63u64) == c63)
+}

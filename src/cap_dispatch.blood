@@ -154,7 +154,7 @@ pub fn browser_right_from_op(op: str) -> Option<BrowserRight> {
     if op == "tabs.focus" {
         return .Some(.FocusTab)
     }
-    if op == "tabs.close" {
+    if op == "tabs.close" || op == "tabs.dedupe" || op == "browser.tabs.dedupe" {
         return .Some(.CloseTab)
     }
     if op == "game.set_mode" {

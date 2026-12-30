@@ -33,6 +33,7 @@ blood --db /tmp/blood-db-bbc-xhigh lint
 | `src/html.blood` | `html_escape`, `percent_decode` | Single-pass HTML escaping & safe percent decoding |
 | `src/omnibox.blood` | `SuggestionKind`, `SuggestionInput`, `RankedSuggestion`, `score_suggestion`, `rank_omnibox` | Tiered omnibox ranking & canonical URI deduplication |
 | `src/tabs.blood` | `TabSlot`, `pick_tabs_to_suspend`, `pick_tabs_to_suspend_into` | LRU tab sleep scheduler with zero-allocation `@budget(max_heap_allocs: 0)` path |
+| `src/tab_dedupe.blood` | `DedupeTab`, `DedupeOptions`, `DedupeReceipt`, `canonicalize_tab_url`, `is_tab_hard_protected`, `plan_tab_dedupe` | Fail-closed deterministic redundant tab deduplication (`browser.tabs.dedupe`) with BLAKE3-256 `receipt_cid` and hard safety protections |
 | `src/routing.blood` | URL classification, loopback detection, internal pages, route TTL | Borrowed byte slices for the navigation path |
 | `src/ui_perf.blood` | State fingerprints, IPC deduplication, scoring, eviction, polling | Stateless UI policies |
 | `src/ffi.blood` | `bbc_*` | C ABI shared by the static and dynamic libraries |

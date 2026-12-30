@@ -1,0 +1,602 @@
+namespace browser_blood_core
+
+// Fail-closed deterministic CE Browser tab deduplication planner (`browser.tabs.dedupe`).
+//
+// Invariants:
+// 1. Canonicalizes pure `ce://` (including `cell://` alias) and `http(s)://` URLs by
+//    lowercasing scheme/host, stripping default ports (`:443` / `:80`) and trailing `/`
+//    from the path, while strictly preserving query (`?...`) and fragment (`#...`) views.
+// 2. Hard Safety Protections (NEVER closed, fail-closed):
+//    - `pinned == true`
+//    - `active == true`
+//    - `workload == "passkeyauth"` OR `classify_tab_workload(url) == .PasskeyAuth` (`ce://approve`)
+//    - `loading == true`
+//    - invalid sentinel `id == 0`
+// 3. Within every duplicate canonical URL group, keeps the highest-priority survivor:
+//    `pinned` > `active` > `live` > lowest `index` (> lowest `id`).
+// 4. When `prune_blank == true`, collapses extra blank/new-tab tabs (`ce://newtab`,
+//    `about:blank`, empty URL) down to at most 1 non-protected survivor.
+// 5. Enforces `closed_ids.len() <= max_close`, strict conservation
+//    (`kept_ids.len() + closed_ids.len() == before_count`), fail-closed duplicate-ID
+//    rejection, and emits a deterministic 64-hex BLAKE3-256 `receipt_cid`.
+
+pub const DEFAULT_TAB_DEDUPE_MAX_CLOSE: u64 = 64u64
+
+@derive(Copy, Eq, std.Json)
+pub struct DedupeOptions {
+    pub keep_pinned: bool
+    pub keep_active: bool
+    pub prune_blank: bool
+    pub max_close: u64
+}
+
+/// Fail-closed default options: preserve pinned and active tabs, keep blank tabs unless
+/// explicitly opted in, and cap closures at `DEFAULT_TAB_DEDUPE_MAX_CLOSE`.
+pub fn default_dedupe_options() -> DedupeOptions {
+    DedupeOptions {
+        keep_pinned: true
+        keep_active: true
+        prune_blank: false
+        max_close: DEFAULT_TAB_DEDUPE_MAX_CLOSE
+    }
+}
+
+@derive(std.Json)
+pub struct DedupeTab {
+    pub id: u32
+    pub index: u32
+    pub url: str
+    pub title: str
+    pub active: bool
+    pub pinned: bool
+    pub live: bool
+    pub loading: bool
+    pub workload: str
+}
+
+@derive(std.Json)
+pub struct DedupeGroup {
+    pub canonical_url: str
+    pub keeper_id: u32
+    pub closed_ids: Vec<u32>
+}
+
+@derive(std.Json)
+pub struct DedupeReceipt {
+    pub ok: bool
+    pub before_count: u64
+    pub after_count: u64
+    pub kept_ids: Vec<u32>
+    pub closed_ids: Vec<u32>
+    pub protected_ids: Vec<u32>
+    pub duplicate_groups: Vec<DedupeGroup>
+    pub receipt_cid: str
+}
+
+priv fn dedupe_hex_nibble(n: u8) -> u8 {
+    if n < 10u8 { 48u8 + n } else { 87u8 + n }
+}
+
+priv fn dedupe_blake3_hex(payload: str) -> str {
+    let raw: Vec<u8> = std.bytes.of_str(payload)
+    let digest: [u8; 32] = std.hash.blake3(raw.view_of())
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let b: u8 = digest[i]
+        out.push_byte(dedupe_hex_nibble(b >> 4u8))
+        out.push_byte(dedupe_hex_nibble(b & 15u8))
+        i += 1u64
+    }
+    out.to_str() catch {
+        std.Malformed { .. } => "0000000000000000000000000000000000000000000000000000000000000000"
+    }
+}
+
+priv fn dedupe_find_scheme_sep(s: str) -> Option<u64> {
+    let n: u64 = s.len()
+    if n < 4u64 {
+        return .None
+    }
+    let i: u64 = 0u64
+    while i + 2u64 < n {
+        if s.byte(i) == 58u8 && s.byte(i + 1u64) == 47u8 && s.byte(i + 2u64) == 47u8 {
+            return .Some(i)
+        }
+        let ch: u8 = s.byte(i)
+        if ch == 47u8 || ch == 63u8 || ch == 35u8 {
+            return .None
+        }
+        i += 1u64
+    }
+    .None
+}
+
+priv fn dedupe_trim_trailing_slashes(s: str, start: u64, end: u64) -> u64 {
+    let e: u64 = end
+    while e > start && s.byte(e - 1u64) == 47u8 {
+        e -= 1u64
+    }
+    e
+}
+
+/// Canonicalize a browser tab URL for duplicate comparison.
+///
+/// - Empty URL, `about:blank`, `ce://newtab[/]`, and `cell://newtab[/]` normalize to `"ce://newtab"`.
+/// - Lowercases scheme and host, normalizes `cell://` -> `ce://`, strips default `:443` (`https`)
+///   and `:80` (`http`) ports, and strips trailing `/` from the path.
+/// - Strictly preserves `?query` and `#fragment` (and path case) so distinct views never collide.
+pub fn canonicalize_tab_url(raw_url: str) -> str {
+    let trimmed: str = raw_url.trim()
+    if trimmed.is_empty() {
+        return "ce://newtab"
+    }
+    let lower_full: str = ascii_lower(trimmed)
+    if lower_full == "about:blank" {
+        return "ce://newtab"
+    }
+    let n: u64 = trimmed.len()
+    let .Some(scheme_end) = dedupe_find_scheme_sep(trimmed) else {
+        let suffix_start: u64 = n
+        let i: u64 = 0u64
+        while i < n {
+            let b: u8 = trimmed.byte(i)
+            if b == 63u8 || b == 35u8 {
+                suffix_start = i
+                break
+            }
+            i += 1u64
+        }
+        let path_end: u64 = dedupe_trim_trailing_slashes(trimmed, 0u64, suffix_start)
+        let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n)
+        let j: u64 = 0u64
+        while j < path_end {
+            out.push_byte(trimmed.byte(j))
+            j += 1u64
+        }
+        let k: u64 = suffix_start
+        while k < n {
+            out.push_byte(trimmed.byte(k))
+            k += 1u64
+        }
+        return out.to_str() catch { std.Malformed { .. } => trimmed.clone() }
+    }
+
+    let raw_scheme: str = ascii_lower("${trimmed[0u64..scheme_end]}")
+    let scheme: str = if raw_scheme == "cell" { "ce" } else { raw_scheme }
+    let auth_start: u64 = scheme_end + 3u64
+    let auth_end: u64 = auth_start
+    while auth_end < n {
+        let b: u8 = trimmed.byte(auth_end)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            break
+        }
+        auth_end += 1u64
+    }
+
+    let host_raw: str = ascii_lower("${trimmed[auth_start..auth_end]}")
+    let host: str = if scheme == "https" && host_raw.ends_with(":443") {
+        "${host_raw[0u64..(host_raw.len() - 4u64)]}"
+    } else if scheme == "http" && host_raw.ends_with(":80") {
+        "${host_raw[0u64..(host_raw.len() - 3u64)]}"
+    } else {
+        host_raw
+    }
+
+    let suffix_start: u64 = n
+    let p: u64 = auth_end
+    while p < n {
+        let b: u8 = trimmed.byte(p)
+        if b == 63u8 || b == 35u8 {
+            suffix_start = p
+            break
+        }
+        p += 1u64
+    }
+    let path_end: u64 = dedupe_trim_trailing_slashes(trimmed, auth_end, suffix_start)
+
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(n + 4u64)
+    out.push_str(scheme)
+    out.push_str("://")
+    out.push_str(host)
+    let j: u64 = auth_end
+    while j < path_end {
+        out.push_byte(trimmed.byte(j))
+        j += 1u64
+    }
+    let k: u64 = suffix_start
+    while k < n {
+        out.push_byte(trimmed.byte(k))
+        k += 1u64
+    }
+    out.to_str() catch { std.Malformed { .. } => trimmed.clone() }
+}
+
+/// Returns `true` iff `url` represents a blank/new-tab page (`""`, `about:blank`, `ce://newtab[/]`).
+pub fn is_blank_tab_url(url: str) -> bool {
+    canonicalize_tab_url(url) == "ce://newtab"
+}
+
+/// Fail-closed hard safety protection check.
+/// Pinned tabs, active tabs, passkey auth (`ce://approve`) tabs, loading tabs, and invalid `id == 0`
+/// tabs are NEVER eligible for closing.
+pub fn is_tab_hard_protected(tab: DedupeTab) -> bool {
+    if tab.id == 0u32 || tab.pinned || tab.active || tab.loading {
+        return true
+    }
+    let wl: str = ascii_lower(tab.workload.trim())
+    if wl == "passkeyauth" || wl == "passkey_auth" || wl == "passkey" {
+        return true
+    }
+    classify_tab_workload(tab.url) == .PasskeyAuth
+}
+
+priv struct IndexedTab {
+    pub tab: DedupeTab
+    pub canon: str
+    pub hard_protected: bool
+}
+
+priv fn cmp_by_index_id(a: IndexedTab, b: IndexedTab) -> Ordering {
+    if a.tab.index < b.tab.index {
+        .Less
+    } else if a.tab.index > b.tab.index {
+        .Greater
+    } else if a.tab.id < b.tab.id {
+        .Less
+    } else if a.tab.id > b.tab.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+// Survivor priority: `pinned` > `active` > `live` > lowest `index` (> lowest `id`).
+priv fn survivor_outranks(a: IndexedTab, b: IndexedTab) -> bool {
+    if a.tab.pinned != b.tab.pinned {
+        return a.tab.pinned
+    }
+    if a.tab.active != b.tab.active {
+        return a.tab.active
+    }
+    if a.tab.live != b.tab.live {
+        return a.tab.live
+    }
+    if a.tab.index != b.tab.index {
+        return a.tab.index < b.tab.index
+    }
+    a.tab.id < b.tab.id
+}
+
+// Close order among non-protected redundant copies: unloaded (`!live`) first,
+// then highest `index` (rightmost/newest copy first), tie-broken by ascending `id`.
+priv fn cmp_close_candidate(a: IndexedTab, b: IndexedTab) -> Ordering {
+    if a.tab.live != b.tab.live {
+        return if !a.tab.live { .Less } else { .Greater }
+    }
+    if a.tab.index != b.tab.index {
+        return if a.tab.index > b.tab.index { .Less } else { .Greater }
+    }
+    if a.tab.id < b.tab.id {
+        .Less
+    } else if a.tab.id > b.tab.id {
+        .Greater
+    } else {
+        .Equal
+    }
+}
+
+priv fn u32_vec_contains(xs: [u32], needle: u32) -> bool {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if xs[i] == needle {
+            return true
+        }
+        i += 1u64
+    }
+    false
+}
+
+priv fn push_u32_csv(mut out: std.bytes.Bytes, xs: [u32]) {
+    let i: u64 = 0u64
+    while i < xs.len() {
+        if i > 0u64 {
+            out.push_byte(44u8)
+        }
+        out.push_u64(xs[i].to_u64())
+        i += 1u64
+    }
+}
+
+priv fn compute_dedupe_receipt_cid(
+    ok: bool,
+    keep_pinned: bool,
+    keep_active: bool,
+    prune_blank: bool,
+    max_close: u64,
+    before_count: u64,
+    after_count: u64,
+    kept_ids: [u32],
+    closed_ids: [u32],
+    protected_ids: [u32],
+    groups: [DedupeGroup],
+) -> str {
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(256u64)
+    buf.push_str("ce.browser.tabs.dedupe.v1|ok=")
+    buf.push_str(if ok { "1" } else { "0" })
+    buf.push_str("|kp=")
+    buf.push_str(if keep_pinned { "1" } else { "0" })
+    buf.push_str("|ka=")
+    buf.push_str(if keep_active { "1" } else { "0" })
+    buf.push_str("|pb=")
+    buf.push_str(if prune_blank { "1" } else { "0" })
+    buf.push_str("|mc=")
+    buf.push_u64(max_close)
+    buf.push_str("|before=")
+    buf.push_u64(before_count)
+    buf.push_str("|after=")
+    buf.push_u64(after_count)
+    buf.push_str("|kept=")
+    push_u32_csv(mut buf, kept_ids)
+    buf.push_str("|closed=")
+    push_u32_csv(mut buf, closed_ids)
+    buf.push_str("|protected=")
+    push_u32_csv(mut buf, protected_ids)
+    buf.push_str("|groups=")
+    let i: u64 = 0u64
+    while i < groups.len() {
+        if i > 0u64 {
+            buf.push_byte(59u8)
+        }
+        buf.push_str(groups[i].canonical_url)
+        buf.push_byte(61u8)
+        buf.push_u64(groups[i].keeper_id.to_u64())
+        buf.push_byte(58u8)
+        push_u32_csv(mut buf, groups[i].closed_ids.view_of())
+        i += 1u64
+    }
+    let payload: str = buf.to_str() catch { std.Malformed { .. } => "ce.browser.tabs.dedupe.v1|err" }
+    dedupe_blake3_hex(payload)
+}
+
+priv fn has_duplicate_tab_ids(tabs: [DedupeTab]) -> bool {
+    let i: u64 = 0u64
+    while i < tabs.len() {
+        let j: u64 = i + 1u64
+        while j < tabs.len() {
+            if tabs[i].id == tabs[j].id {
+                return true
+            }
+            j += 1u64
+        }
+        i += 1u64
+    }
+    false
+}
+
+/// Fail-closed deterministic CE Browser tab deduplication planner.
+///
+/// Hard safety protections (`pinned`, `active`, `passkeyauth` / `ce://approve`, `loading`)
+/// are ALWAYS enforced fail-closed even if `opts.keep_pinned` or `opts.keep_active` is `false`.
+pub fn plan_tab_dedupe(tabs: [DedupeTab], opts: DedupeOptions) -> DedupeReceipt {
+    let keep_pinned: bool = opts.keep_pinned
+    let keep_active: bool = opts.keep_active
+    let prune_blank: bool = opts.prune_blank
+    let max_close: u64 = opts.max_close
+    let before_count: u64 = tabs.len()
+    let items: Vec<IndexedTab> = Vec.with_capacity<IndexedTab>(before_count)
+    let i: u64 = 0u64
+    while i < before_count {
+        let t: DedupeTab = DedupeTab {
+            id: tabs[i].id
+            index: tabs[i].index
+            url: tabs[i].url.clone()
+            title: tabs[i].title.clone()
+            active: tabs[i].active
+            pinned: tabs[i].pinned
+            live: tabs[i].live
+            loading: tabs[i].loading
+            workload: tabs[i].workload.clone()
+        }
+        let canon: str = canonicalize_tab_url(t.url)
+        let hard_prot: bool = is_tab_hard_protected(t)
+        items.push(IndexedTab {
+            tab: move t
+            canon: move canon
+            hard_protected: hard_prot
+        })
+        i += 1u64
+    }
+    items.sort_by { a, b => cmp_by_index_id(a, b) }
+
+    let protected_ids: Vec<u32> = []
+    let p_idx: u64 = 0u64
+    while p_idx < items.len() {
+        if items[p_idx].hard_protected {
+            protected_ids.push(items[p_idx].tab.id)
+        }
+        p_idx += 1u64
+    }
+
+    // Fail-closed: refuse to close anything if input contains duplicate tab IDs.
+    if has_duplicate_tab_ids(tabs) {
+        let all_kept: Vec<u32> = Vec.with_capacity<u32>(before_count)
+        let k: u64 = 0u64
+        while k < items.len() {
+            all_kept.push(items[k].tab.id)
+            k += 1u64
+        }
+        let empty_closed: Vec<u32> = []
+        let empty_groups: Vec<DedupeGroup> = []
+        let cid: str = compute_dedupe_receipt_cid(
+            false,
+            keep_pinned,
+            keep_active,
+            prune_blank,
+            max_close,
+            before_count,
+            before_count,
+            all_kept.view_of(),
+            empty_closed.view_of(),
+            protected_ids.view_of(),
+            empty_groups.view_of(),
+        )
+        return DedupeReceipt {
+            ok: false
+            before_count: before_count
+            after_count: before_count
+            kept_ids: move all_kept
+            closed_ids: move empty_closed
+            protected_ids: move protected_ids
+            duplicate_groups: move empty_groups
+            receipt_cid: move cid
+        }
+    }
+
+    // Collect distinct canonical URLs in deterministic first-appearance order.
+    let group_urls: Vec<str> = []
+    let u_idx: u64 = 0u64
+    while u_idx < items.len() {
+        let c: str = items[u_idx].canon.clone()
+        let seen: bool = false
+        let g_scan: u64 = 0u64
+        while g_scan < group_urls.len() {
+            if group_urls[g_scan] == c {
+                seen = true
+                break
+            }
+            g_scan += 1u64
+        }
+        if !seen {
+            group_urls.push(move c)
+        }
+        u_idx += 1u64
+    }
+
+    let closed_ids: Vec<u32> = []
+    let duplicate_groups: Vec<DedupeGroup> = []
+    let g_idx: u64 = 0u64
+    while g_idx < group_urls.len() {
+        let url_key: str = group_urls[g_idx].clone()
+        let is_blank: bool = url_key == "ce://newtab"
+        if is_blank && !prune_blank {
+            g_idx += 1u64
+            continue
+        }
+
+        let members: Vec<IndexedTab> = []
+        let m_scan: u64 = 0u64
+        while m_scan < items.len() {
+            if items[m_scan].canon == url_key {
+                let src: DedupeTab = items[m_scan].tab
+                members.push(IndexedTab {
+                    tab: DedupeTab {
+                        id: src.id
+                        index: src.index
+                        url: src.url.clone()
+                        title: src.title.clone()
+                        active: src.active
+                        pinned: src.pinned
+                        live: src.live
+                        loading: src.loading
+                        workload: src.workload.clone()
+                    }
+                    canon: items[m_scan].canon.clone()
+                    hard_protected: items[m_scan].hard_protected
+                })
+            }
+            m_scan += 1u64
+        }
+
+        if members.len() >= 2u64 {
+            // Pick highest-priority survivor (`pinned` > `active` > `live` > lowest `index`).
+            let best_pos: u64 = 0u64
+            let s_idx: u64 = 1u64
+            while s_idx < members.len() {
+                if survivor_outranks(members[s_idx], members[best_pos]) {
+                    best_pos = s_idx
+                }
+                s_idx += 1u64
+            }
+            let keeper_id: u32 = members[best_pos].tab.id
+
+            // Gather non-survivor, non-protected close candidates.
+            let candidates: Vec<IndexedTab> = []
+            let c_idx: u64 = 0u64
+            while c_idx < members.len() {
+                if c_idx != best_pos && !members[c_idx].hard_protected {
+                    let src: DedupeTab = members[c_idx].tab
+                    candidates.push(IndexedTab {
+                        tab: DedupeTab {
+                            id: src.id
+                            index: src.index
+                            url: src.url.clone()
+                            title: src.title.clone()
+                            active: src.active
+                            pinned: src.pinned
+                            live: src.live
+                            loading: src.loading
+                            workload: src.workload.clone()
+                        }
+                        canon: members[c_idx].canon.clone()
+                        hard_protected: false
+                    })
+                }
+                c_idx += 1u64
+            }
+            candidates.sort_by { a, b => cmp_close_candidate(a, b) }
+
+            let group_closed: Vec<u32> = []
+            let x: u64 = 0u64
+            while x < candidates.len() {
+                if closed_ids.len() < max_close {
+                    let cid_val: u32 = candidates[x].tab.id
+                    group_closed.push(cid_val)
+                    closed_ids.push(cid_val)
+                }
+                x += 1u64
+            }
+            duplicate_groups.push(DedupeGroup {
+                canonical_url: move url_key
+                keeper_id: keeper_id
+                closed_ids: move group_closed
+            })
+        }
+        g_idx += 1u64
+    }
+
+    let kept_ids: Vec<u32> = Vec.with_capacity<u32>(before_count - closed_ids.len())
+    let k_idx: u64 = 0u64
+    while k_idx < items.len() {
+        let tid: u32 = items[k_idx].tab.id
+        if !u32_vec_contains(closed_ids.view_of(), tid) {
+            kept_ids.push(tid)
+        }
+        k_idx += 1u64
+    }
+
+    let after_count: u64 = kept_ids.len()
+    let cid: str = compute_dedupe_receipt_cid(
+        true,
+        keep_pinned,
+        keep_active,
+        prune_blank,
+        max_close,
+        before_count,
+        after_count,
+        kept_ids.view_of(),
+        closed_ids.view_of(),
+        protected_ids.view_of(),
+        duplicate_groups.view_of(),
+    )
+    DedupeReceipt {
+        ok: true
+        before_count: before_count
+        after_count: after_count
+        kept_ids: move kept_ids
+        closed_ids: move closed_ids
+        protected_ids: move protected_ids
+        duplicate_groups: move duplicate_groups
+        receipt_cid: move cid
+    }
+}

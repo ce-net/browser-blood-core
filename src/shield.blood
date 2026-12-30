@@ -414,11 +414,17 @@ priv fn shield_has_tracking_query_bounds(s: str, q_pos: u64, hash_pos: u64) -> b
     false
 }
 
+@derive(Copy, Eq)
+pub struct ShieldContext {
+    pub is_third_party: bool
+    pub is_ce_native: bool
+}
+
 /// Evaluate a network request through CE Browser's zero-allocation Ad, Tracker &
 /// Fingerprinter Shield.
 ///
 /// Precedence:
-/// 1. Native `ce://` routes (`is_ce_native == true`) are always fast-path `.Allow`.
+/// 1. Native `ce://` routes (`ctx.is_ce_native == true`) are always fast-path `.Allow`.
 /// 2. Known ad-network domains return `.BlockAd`; known tracker/telemetry/fingerprinter
 ///    domains return `.BlockTracker`.
 /// 3. For third-party requests, ad/tracker subdomain prefixes and script/beacon paths are blocked.
@@ -428,10 +434,9 @@ priv fn shield_has_tracking_query_bounds(s: str, q_pos: u64, hash_pos: u64) -> b
 pub fn check_request_shield(
     host: str,
     path: str,
-    is_third_party: bool,
-    is_ce_native: bool,
+    ctx: ShieldContext,
 ) -> ShieldDecision {
-    if is_ce_native {
+    if ctx.is_ce_native {
         return .Allow
     }
     let (start, end) = shield_host_bounds(host)
@@ -442,7 +447,7 @@ pub fn check_request_shield(
         if shield_is_tracker_domain_bounds(host, start, end) {
             return .BlockTracker
         }
-        if is_third_party {
+        if ctx.is_third_party {
             if shield_has_label_prefix_3plus(host, start, end, "ads")
                 || shield_has_label_prefix_3plus(host, start, end, "adserver")
                 || shield_has_label_prefix_3plus(host, start, end, "adservice")
@@ -460,7 +465,7 @@ pub fn check_request_shield(
             }
         }
     }
-    if is_third_party {
+    if ctx.is_third_party {
         let path_end: u64 = shield_path_only_end(path)
         if shield_is_third_party_ad_path(path, path_end) {
             return .BlockAd

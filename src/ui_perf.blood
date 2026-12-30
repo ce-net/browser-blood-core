@@ -1,0 +1,65 @@
+namespace browser_blood_core
+
+/// Compare against the last successfully emitted snapshot. The first snapshot
+/// is unconditional. Keep independent hashes for independent event streams.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn should_skip_emit(previous_hash: u64, current_hash: u64) -> u8 {
+    if previous_hash == current_hash { 1u8 } else { 0u8 }
+}
+
+/// FNV-1a over the original bytes, including embedded NULs. Multiplication is
+/// modulo 2^64. This is a UI fingerprint, never a capability or identity check.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+@overflow(wrap)
+pub fn fnv1a64(bytes: [u8]) -> u64 {
+    let hash: u64 = 14695981039346656037u64
+    let i: u64 = 0u64
+    while i < bytes.len() {
+        hash = (hash ^ bytes[i].to_u64()) * 1099511628211u64
+        i += 1u64
+    }
+    hash
+}
+
+/// Score one borrowed candidate. Prefer native CE routes within a match tier.
+/// A blank filter or a non-match has no score, including on the home page.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn omnibox_score(query: [u8], url: [u8], title: [u8]) -> u32 {
+    let q: [u8] = trim_ascii_space(query)
+    if q.is_empty() {
+        return 0u32
+    }
+    let uri: [u8] = trim_ascii_space(url)
+    let base: u32 = omnibox_match_tier(q, uri, trim_ascii_space(title))
+    if base != 0u32 && classify_url(uri) == 1u8 && web_bridge_prefix_len(uri) == 0u64 {
+        return base + 20u32
+    }
+    base
+}
+
+/// Requested eviction count. Select eligible victims with the existing LRU
+/// scheduler so active, pinned and protected views survive memory pressure.
+/// Pressure levels are normal (0), warning (1), and critical (2 or higher).
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn webview_eviction_count(live: u32, ram_mb: u32, pressure: u8) -> u32 {
+    let keep: u32 = if pressure >= 2u8 {
+        1u32
+    } else if ram_mb <= 8192u32 {
+        if pressure == 0u8 { 3u32 } else { 1u32 }
+    } else if pressure == 1u8 {
+        2u32
+    } else if ram_mb <= 16384u32 {
+        6u32
+    } else {
+        10u32
+    }
+    if live > keep { live - keep } else { 0u32 }
+}
+
+/// Hidden windows rely only on a visibility event to resume. Zero means
+/// cancel the timer, never schedule a zero-delay timer.
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn poll_interval_ms(hidden: u8, busy: u8) -> u32 {
+    if hidden != 0u8 { return 0u32 }
+    if busy != 0u8 { 250u32 } else { 2000u32 }
+}

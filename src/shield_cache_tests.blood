@@ -10,7 +10,14 @@ priv fn sc_zero_alloc_shield_check(
     is_third_party: bool,
     is_ce_native: bool,
 ) -> ShieldDecision {
-    check_request_shield(host, path, is_third_party, is_ce_native)
+    check_request_shield(
+        host,
+        path,
+        ShieldContext {
+            is_third_party: is_third_party
+            is_ce_native: is_ce_native
+        },
+    )
 }
 
 priv fn sc_make_entry(

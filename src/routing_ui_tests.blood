@@ -1,0 +1,207 @@
+namespace browser_blood_core
+
+// Exercise the actual exported functions, including their allocation budgets.
+test "route classes distinguish explicit schemes from incomplete and bare input" {
+    let empty: [u8; 0] = []
+    assert(bbc_classify_url(empty) == 0u8)
+    assert(bbc_classify_url("  ") == 0u8)
+    assert(bbc_classify_url("example.org") == 0u8)
+    assert(bbc_classify_url("https:/") == 0u8)
+    assert(bbc_classify_url("httpsx://example.org") == 0u8)
+    assert(bbc_classify_url(" CE://market ") == 1u8)
+    assert(bbc_classify_url("cell://foreman") == 1u8)
+    assert(bbc_classify_url("hTTps://site.test") == 2u8)
+    assert(bbc_classify_url("http://site.test") == 3u8)
+    assert(bbc_classify_url("about:blank") == 4u8)
+    assert(bbc_classify_url("internal:settings") == 4u8)
+    assert(bbc_classify_url("file:///document") == 5u8)
+}
+
+test "route classification identifies blocked schemes only at the start" {
+    assert(bbc_classify_url("\tJaVaScRiPt:void(0)") == 6u8)
+    assert(bbc_classify_url("vbscript:") == 6u8)
+    assert(bbc_classify_url("DATA:text/plain,abc") == 6u8)
+    assert(bbc_classify_url("blob:https://example.org") == 6u8)
+    assert(bbc_classify_url("chrome:settings") == 6u8)
+    assert(bbc_classify_url("chrome-extension://example") == 6u8)
+    assert(bbc_classify_url("https://site.test/?page=about:blank") == 2u8)
+    assert(bbc_classify_url("database:") == 0u8)
+}
+
+test "loopback leak detection handles direct wrapped and embedded proxy endpoints" {
+    assert(bbc_has_loopback_leak("127.0.0.1:7780") == 1u8)
+    assert(bbc_has_loopback_leak("http://127.0.0.1:7780/ce/foreman") == 1u8)
+    assert(bbc_has_loopback_leak("https://LOCALHOST:7780?tab=2") == 1u8)
+    assert(bbc_has_loopback_leak("ce://web/127.0.0.1") == 1u8)
+    assert(bbc_has_loopback_leak("cell://web/127.0.0.1") == 1u8)
+    assert(bbc_has_loopback_leak("cell://web/https/127.0.0.1") == 1u8)
+    assert(bbc_has_loopback_leak("CE://WEB/127.0.0.1/path") == 1u8)
+    assert(bbc_has_loopback_leak("ce://web/127.0.0.1:80") == 1u8)
+    assert(bbc_has_loopback_leak("ce://web/http/127.0.0.1/") == 1u8)
+    assert(bbc_has_loopback_leak("ce://web/https/127.0.0.1/") == 1u8)
+    assert(bbc_has_loopback_leak("ce://web/http://127.0.0.1") == 1u8)
+    assert(bbc_has_loopback_leak("ce://web/https://127.0.0.1/path") == 1u8)
+    assert(bbc_has_loopback_leak("ce://web/http://localhost:7780/ce/home") == 1u8)
+    assert(bbc_has_loopback_leak("https://site.test/?next=http://127.0.0.1:7780#here") == 1u8)
+}
+
+test "loopback leak detection observes label address and port boundaries" {
+    assert(bbc_has_loopback_leak("") == 0u8)
+    assert(bbc_has_loopback_leak("ce://web/127.0.0.") == 0u8)
+    assert(bbc_has_loopback_leak("ce://web/127.0.0.10") == 0u8)
+    assert(bbc_has_loopback_leak("trace://web/127.0.0.1") == 0u8)
+    assert(bbc_has_loopback_leak("ce://web/127.0.0.1.example.org") == 0u8)
+    assert(bbc_has_loopback_leak("http://127.0.0.1:77800/") == 0u8)
+    assert(bbc_has_loopback_leak("http://127.0.0.1:7777/") == 0u8)
+    assert(bbc_has_loopback_leak("http://notlocalhost:7780/") == 0u8)
+    assert(bbc_has_loopback_leak("http://foo.localhost:7780/") == 0u8)
+    assert(bbc_has_loopback_leak("http://1127.0.0.1:7780/") == 0u8)
+    assert(bbc_has_loopback_leak("ce://foreman") == 0u8)
+}
+
+test "internal pages match complete CE hosts with path query and fragment" {
+    assert(bbc_is_internal_page("ce://newtab") == 1u8)
+    assert(bbc_is_internal_page("CE://HOME/") == 1u8)
+    assert(bbc_is_internal_page("ce://capabilities?filter=apps") == 1u8)
+    assert(bbc_is_internal_page("ce://identities#active") == 1u8)
+    assert(bbc_is_internal_page("ce://devices/list") == 1u8)
+    assert(bbc_is_internal_page("ce://market") == 1u8)
+    assert(bbc_is_internal_page("ce://history") == 1u8)
+    assert(bbc_is_internal_page("ce://bookmarks") == 1u8)
+    assert(bbc_is_internal_page("ce://settings") == 1u8)
+    assert(bbc_is_internal_page("ce://downloads") == 1u8)
+    assert(bbc_is_internal_page("ce://search") == 1u8)
+    assert(bbc_is_internal_page("ce://find") == 1u8)
+    assert(bbc_is_internal_page("ce://cells") == 1u8)
+    assert(bbc_is_internal_page("ce://apps") == 1u8)
+}
+
+test "internal pages exclude remote routes and authority lookalikes" {
+    assert(bbc_is_internal_page("") == 0u8)
+    assert(bbc_is_internal_page("ce://") == 0u8)
+    assert(bbc_is_internal_page("https://home") == 0u8)
+    assert(bbc_is_internal_page("ce://web/home") == 0u8)
+    assert(bbc_is_internal_page("ce://foreman") == 0u8)
+    assert(bbc_is_internal_page("ce://market-oracle") == 0u8)
+    assert(bbc_is_internal_page("ce://home.example") == 0u8)
+    assert(bbc_is_internal_page("ce://home@other") == 0u8)
+    assert(bbc_is_internal_page("ce://home:443") == 0u8)
+    assert(bbc_is_internal_page("ce://home%2fother") == 0u8)
+}
+
+test "resolver cache TTL is scoped to CE routes and backs off briefly on misses" {
+    assert(bbc_route_cache_ttl_ms("ce://foreman", 1u8) == 60000u64)
+    assert(bbc_route_cache_ttl_ms("CE://foreman/jobs?filter=all", 1u8) == 60000u64)
+    assert(bbc_route_cache_ttl_ms("ce://foreman", 0u8) == 1000u64)
+    assert(bbc_route_cache_ttl_ms("ce://foreman", 255u8) == 1000u64)
+    assert(bbc_route_cache_ttl_ms("ce://market-oracle", 1u8) == 60000u64)
+    assert(bbc_route_cache_ttl_ms("ce://market/item", 1u8) == 0u64)
+    assert(bbc_route_cache_ttl_ms("ce://web/127.0.0.1", 1u8) == 0u64)
+    assert(bbc_route_cache_ttl_ms("ce://localhost", 1u8) == 0u64)
+    assert(bbc_route_cache_ttl_ms("ce://127.0.0.1", 1u8) == 0u64)
+    assert(bbc_route_cache_ttl_ms("ce://a..b", 1u8) == 0u64)
+    assert(bbc_route_cache_ttl_ms("ce:///home", 1u8) == 0u64)
+    assert(bbc_route_cache_ttl_ms("https://example.org", 1u8) == 0u64)
+    assert(bbc_route_cache_ttl_ms("", 0u8) == 0u64)
+}
+
+test "FNV-1a uses standard unsigned 64-bit vectors and preserves binary data" {
+    assert(bbc_fnv1a64("") == 14695981039346656037u64)
+    assert(bbc_fnv1a64("a") == 12638187200555641996u64)
+    assert(bbc_fnv1a64("hello") == 11831194018420276491u64)
+    assert(bbc_fnv1a64("foobar") == 9625390261332436968u64)
+    let raw: [u8; 4] = [255u8, 0u8, 128u8, 0u8]
+    assert(bbc_fnv1a64(raw) != bbc_fnv1a64(raw[0u64..2u64]))
+    assert(bbc_fnv1a64(raw) == fnv1a64(raw))
+}
+
+test "IPC skips identical snapshots only and compares every hash bit" {
+    let state: u64 = bbc_fnv1a64("tabs:42,7")
+    assert(bbc_should_skip_emit(state, state) == 1u8)
+    assert(bbc_should_skip_emit(state, bbc_fnv1a64("tabs:7,42")) == 0u8)
+    assert(bbc_should_skip_emit(0u64, 0u64) == 1u8)
+    assert(bbc_should_skip_emit(0u64, 9223372036854775808u64) == 0u8)
+    assert(bbc_should_skip_emit(std.u64.MAX, std.u64.MAX) == 1u8)
+}
+
+test "omnibox ranks exact then prefix and applies CE preference within tiers" {
+    let exact: u32 = bbc_omnibox_score("  MaRket ", "CE://MARKET/", "")
+    let web: u32 = bbc_omnibox_score("market", "https://www.market/", "")
+    let prefix: u32 = bbc_omnibox_score("market", "ce://market-oracle", "")
+    let site: u32 = bbc_omnibox_score("market", "http://market.test", "")
+    assert(exact > web && web > prefix && prefix > site)
+    assert(bbc_omnibox_score("ce://market", "CE://market", "") == exact)
+    assert(bbc_omnibox_score("market", "ce://web/market", "") == web)
+    assert(bbc_omnibox_score("market", "cell://web/market", "") == web)
+    assert(bbc_omnibox_score("market", "ce://web/https/www.market/", "") == web)
+    assert(bbc_omnibox_score("market", "cell://web/http://market", "") == web)
+    assert(bbc_omnibox_score("market", "cell://market", "") == exact)
+    assert(bbc_omnibox_score("market", "https://market", "market") == web)
+}
+
+test "omnibox ranks title prefix word and substring above URL fragments" {
+    let prefix: u32 = bbc_omnibox_score("app", "https://site", "Applications")
+    let word: u32 = bbc_omnibox_score("app", "", "My-Apps")
+    let part: u32 = bbc_omnibox_score("app", "", "Mapper")
+    let path: u32 = bbc_omnibox_score("app", "ce://docs/apps", "")
+    assert(prefix > word && word > part && part > path && path > 0u32)
+    assert(bbc_omnibox_score("app", "", "Mapper App") == word)
+    assert(bbc_omnibox_score("app", "", "Åland Apps") == word)
+    assert(bbc_omnibox_score("東京", "", "My 東京") == word)
+    assert(bbc_omnibox_score("post", "ce://home", "news") == 0u32)
+    assert(bbc_omnibox_score("foo", "", "") == 0u32)
+    assert(bbc_omnibox_score("", "", "") == 0u32)
+    assert(bbc_omnibox_score("   ", "ce://home", "home") == 0u32)
+}
+
+test "large byte slices preserve final bytes and matches past 16-bit offsets" {
+    let long: Vec<u8> = Vec.filled<u8>(65537u64, 97u8)
+    let before: u64 = bbc_fnv1a64(long)
+    assert(bbc_omnibox_score(long, "ce://app", "") == 0u32)
+    assert(bbc_omnibox_score(long, long, "") == 1000u32)
+    assert(bbc_classify_url(long) == 0u8)
+    assert(bbc_is_internal_page(long) == 0u8)
+    assert(bbc_has_loopback_leak(long) == 0u8)
+    long.push_bytes("/localhost:7780")
+    assert(bbc_fnv1a64(long) != before)
+    assert(bbc_has_loopback_leak(long) == 1u8)
+    assert(bbc_omnibox_score("localhost:7780", "", long) == 550u32)
+    assert(bbc_omnibox_score("aaaaaaaaaaaaaaaaaaaaaaaaaaaab", "", long) == 0u32)
+}
+
+test "a repeated substring can still be promoted at a later word boundary" {
+    let query: Vec<u8> = Vec.filled<u8>(1024u64, 97u8)
+    let title: Vec<u8> = Vec.filled<u8>(8193u64, 97u8)
+    title[0u64] = 120u8
+    assert(bbc_omnibox_score(query, "", title) == 500u32)
+    title.push(32u8)
+    title.push_bytes(query)
+    assert(bbc_omnibox_score(query, "", title) == 550u32)
+}
+
+test "8 GiB eviction keeps three normally and only the active view under pressure" {
+    assert(bbc_webview_eviction_count(0u32, 8192u32, 0u8) == 0u32)
+    assert(bbc_webview_eviction_count(1u32, 8192u32, 2u8) == 0u32)
+    assert(bbc_webview_eviction_count(3u32, 8192u32, 0u8) == 0u32)
+    assert(bbc_webview_eviction_count(10u32, 8192u32, 0u8) == 7u32)
+    assert(bbc_webview_eviction_count(10u32, 8192u32, 1u8) == 9u32)
+    assert(bbc_webview_eviction_count(10u32, 8192u32, 2u8) == 9u32)
+    assert(bbc_webview_eviction_count(10u32, 0u32, 1u8) == 9u32)
+}
+
+test "eviction budgets scale with memory without unsigned underflow" {
+    assert(bbc_webview_eviction_count(12u32, 16384u32, 0u8) == 6u32)
+    assert(bbc_webview_eviction_count(12u32, 32768u32, 0u8) == 2u32)
+    assert(bbc_webview_eviction_count(12u32, 32768u32, 1u8) == 10u32)
+    assert(bbc_webview_eviction_count(12u32, 32768u32, 2u8) == 11u32)
+    assert(bbc_webview_eviction_count(0u32, std.u32.MAX, 255u8) == 0u32)
+    assert(bbc_webview_eviction_count(std.u32.MAX, std.u32.MAX, 255u8) == std.u32.MAX - 1u32)
+}
+
+test "hidden always disables polling even when busy and visibility resumes it" {
+    assert(bbc_poll_interval_ms(1u8, 0u8) == 0u32)
+    assert(bbc_poll_interval_ms(1u8, 1u8) == 0u32)
+    assert(bbc_poll_interval_ms(255u8, 255u8) == 0u32)
+    assert(bbc_poll_interval_ms(0u8, 1u8) == 250u32)
+    assert(bbc_poll_interval_ms(0u8, 0u8) == 2000u32)
+}

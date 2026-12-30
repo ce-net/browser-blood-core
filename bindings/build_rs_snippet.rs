@@ -2,7 +2,7 @@
 //!
 //! Supports either:
 //! 1. Prebuilt `BROWSER_BLOOD_CORE_LIB_DIR` (ideal for CI matrix builds with `BLOOD_CPU=generic`), or
-//! 2. Automatic local rebuild via `blood build browser_blood_core --release --opt 3 --emit staticlib`.
+//! 2. Rebuild the static archive from Blood sources in an isolated Cargo output store.
 
 use std::env;
 use std::path::PathBuf;
@@ -12,6 +12,7 @@ fn main() {
     if let Ok(prebuilt_dir) = env::var("BROWSER_BLOOD_CORE_LIB_DIR") {
         println!("cargo:rustc-link-search=native={prebuilt_dir}");
         println!("cargo:rustc-link-lib=static=browser_blood_core");
+        println!("cargo:rerun-if-changed={prebuilt_dir}/libbrowser_blood_core.a");
         println!("cargo:rerun-if-env-changed=BROWSER_BLOOD_CORE_LIB_DIR");
         return;
     }
@@ -24,12 +25,16 @@ fn main() {
 
     let mut cmd = Command::new(env::var("BLOOD_BIN").unwrap_or_else(|_| "blood".into()));
     cmd.current_dir(&core_dir)
+        .arg("--db")
+        .arg(out_dir.join("blood-db"))
         .args([
             "build",
             "browser_blood_core",
             "--release",
             "--opt",
             "3",
+            "--lto",
+            "full",
             "--emit",
             "staticlib",
             "-o",
@@ -48,13 +53,7 @@ fn main() {
     println!("cargo:rerun-if-env-changed=BROWSER_BLOOD_CORE_SRC_DIR");
     println!("cargo:rerun-if-env-changed=BLOOD_BIN");
     println!("cargo:rerun-if-env-changed=BLOOD_TARGET");
-    for file in [
-        "package.blood",
-        "src/uri.blood",
-        "src/omnibox.blood",
-        "src/tabs.blood",
-        "src/ffi.blood",
-    ] {
+    for file in ["package.blood", "src"] {
         println!("cargo:rerun-if-changed={}", core_dir.join(file).display());
     }
 }

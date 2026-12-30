@@ -1,0 +1,926 @@
+namespace browser_blood_core
+
+// Zero-allocation Game/WebGL Tab Protector, Frame-Budget Policy Scheduler,
+// Asset MIME/Cache-Control Classifier, and WebAuthn Origin Policy for CE Browser.
+//
+// Designed for `@budget(max_heap_allocs: 0)` hot paths in both Pure Blood cells
+// and `browser-native` via C-ABI FFI (`bbc_*`).
+
+pub const TAB_FLAG_LIVE: u32 = 1u32
+pub const TAB_FLAG_PINNED: u32 = 2u32
+pub const TAB_FLAG_GAME: u32 = 4u32
+pub const TAB_FLAG_MULTIPLAYER: u32 = 8u32
+pub const TAB_FLAG_AUDIO: u32 = 16u32
+
+@derive(Copy, Eq)
+pub enum TabWorkload {
+    Standard
+    HeavyApp
+    GameWebGl
+    PasskeyAuth
+}
+
+@derive(Copy, Eq)
+pub enum GamePerfMode {
+    Auto
+    Balanced
+    Performance
+    Ultra
+}
+
+@derive(Copy, Eq)
+pub enum AssetMime {
+    Html
+    Css
+    JavaScript
+    Wasm
+    Json
+    Svg
+    Png
+    Jpeg
+    Webp
+    Gif
+    Icon
+    Woff2
+    Glb
+    Gltf
+    AudioOgg
+    AudioMp3
+    AudioWav
+    Binary
+    Text
+}
+
+@derive(Copy, Eq)
+pub enum CachePolicy {
+    NoStore
+    NoCacheRevalidate
+    ShortPublic
+    ImmutableLong
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct GameTabSlot {
+    pub id: u32
+    pub flags: u32
+    pub last_used_ms: u64
+}
+
+@repr(C)
+@derive(Copy, Eq)
+pub struct PerfPolicy {
+    pub target_fps: u32
+    pub frame_budget_us: u32
+    pub max_dpr_x100: u32
+    pub max_live_tabs: u32
+    pub suspend_bg_tabs: u8
+    pub pause_hidden_raf: u8
+    pub cache_tier: u8
+    pub webgl_power_high: u8
+}
+
+priv fn gp_lower(b: u8) -> u8 {
+    if b >= 65u8 && b <= 90u8 { b + 32u8 } else { b }
+}
+
+priv fn gp_eq_ci(s: str, start: u64, end: u64, lower_lit: str) -> bool {
+    let n: u64 = end - start
+    if n != lower_lit.len() {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < n {
+        if gp_lower(s.byte(start + i)) != lower_lit.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gp_starts_with_ci(s: str, start: u64, end: u64, lower_prefix: str) -> bool {
+    let plen: u64 = lower_prefix.len()
+    if end - start < plen {
+        return false
+    }
+    let i: u64 = 0u64
+    while i < plen {
+        if gp_lower(s.byte(start + i)) != lower_prefix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gp_ends_with_ci(s: str, start: u64, end: u64, lower_suffix: str) -> bool {
+    let slen: u64 = lower_suffix.len()
+    if end - start < slen {
+        return false
+    }
+    let off: u64 = end - slen
+    let i: u64 = 0u64
+    while i < slen {
+        if gp_lower(s.byte(off + i)) != lower_suffix.byte(i) {
+            return false
+        }
+        i += 1u64
+    }
+    true
+}
+
+priv fn gp_trim_bounds(s: str) -> (u64, u64) {
+    let a: u64 = 0u64
+    let b: u64 = s.len()
+    while a < b && s.byte(a) <= 32u8 {
+        a += 1u64
+    }
+    while b > a && s.byte(b - 1u64) <= 32u8 {
+        b -= 1u64
+    }
+    (a, b)
+}
+
+priv fn gp_strip_ce_domain_suffix(s: str, start: u64, end: u64) -> u64 {
+    let e: u64 = end
+    while e > start && s.byte(e - 1u64) == 46u8 {
+        e -= 1u64
+    }
+    if gp_ends_with_ci(s, start, e, ".mesh.ce") {
+        return e - 8u64
+    }
+    if gp_ends_with_ci(s, start, e, ".local.ce") {
+        return e - 9u64
+    }
+    if gp_ends_with_ci(s, start, e, ".site") {
+        return e - 5u64
+    }
+    if gp_ends_with_ci(s, start, e, ".ce") {
+        return e - 3u64
+    }
+    e
+}
+
+priv fn gp_is_game_slug(s: str, start: u64, end: u64) -> bool {
+    let e: u64 = gp_strip_ce_domain_suffix(s, start, end)
+    if e <= start {
+        return false
+    }
+    gp_eq_ci(s, start, e, "emberwild")
+        || gp_eq_ci(s, start, e, "emberwild-soundlab")
+        || gp_eq_ci(s, start, e, "everbrick")
+        || gp_eq_ci(s, start, e, "vitruvian")
+        || gp_eq_ci(s, start, e, "vitruvian-3d")
+        || gp_eq_ci(s, start, e, "spacegame")
+        || gp_eq_ci(s, start, e, "voxel-seas")
+        || gp_eq_ci(s, start, e, "games")
+        || gp_eq_ci(s, start, e, "game-room")
+        || gp_eq_ci(s, start, e, "ridgeworks")
+        || gp_eq_ci(s, start, e, "the-dungeon")
+        || gp_eq_ci(s, start, e, "dungeon")
+        || gp_eq_ci(s, start, e, "ct150-3d")
+        || gp_eq_ci(s, start, e, "freefall")
+        || gp_eq_ci(s, start, e, "worldcraft")
+        || gp_eq_ci(s, start, e, "voxel")
+        || gp_eq_ci(s, start, e, "arcade")
+        || gp_eq_ci(s, start, e, "harmony")
+        || gp_eq_ci(s, start, e, "replicate")
+        || gp_starts_with_ci(s, start, e, "emberwild-")
+        || gp_starts_with_ci(s, start, e, "everbrick-")
+        || gp_starts_with_ci(s, start, e, "vitruvian-")
+}
+
+priv fn gp_is_passkey_slug(s: str, start: u64, end: u64) -> bool {
+    let e: u64 = gp_strip_ce_domain_suffix(s, start, end)
+    if e <= start {
+        return false
+    }
+    gp_eq_ci(s, start, e, "approve")
+        || gp_eq_ci(s, start, e, "passkey")
+        || gp_eq_ci(s, start, e, "signin")
+        || gp_eq_ci(s, start, e, "sign-in")
+}
+
+priv fn gp_is_heavy_app_slug(s: str, start: u64, end: u64) -> bool {
+    let e: u64 = gp_strip_ce_domain_suffix(s, start, end)
+    if e <= start {
+        return false
+    }
+    gp_eq_ci(s, start, e, "foreman")
+        || gp_eq_ci(s, start, e, "trana")
+        || gp_eq_ci(s, start, e, "ce-bot")
+        || gp_eq_ci(s, start, e, "market")
+        || gp_eq_ci(s, start, e, "humanizer")
+        || gp_eq_ci(s, start, e, "turbo")
+        || gp_eq_ci(s, start, e, "ceo-radar")
+        || gp_eq_ci(s, start, e, "memory")
+}
+
+priv fn gp_find_byte(s: str, start: u64, end: u64, needle: u8) -> u64 {
+    let i: u64 = start
+    while i < end {
+        if s.byte(i) == needle {
+            return i
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn gp_find_delim(s: str, start: u64, end: u64) -> u64 {
+    let i: u64 = start
+    while i < end {
+        let b: u8 = s.byte(i)
+        if b == 47u8 || b == 63u8 || b == 35u8 {
+            return i
+        }
+        i += 1u64
+    }
+    end
+}
+
+priv fn gp_strip_port(s: str, start: u64, end: u64) -> u64 {
+    if start < end && s.byte(start) == 91u8 {
+        let close: u64 = gp_find_byte(s, start, end, 93u8)
+        return if close < end { close + 1u64 } else { end }
+    }
+    let colon: u64 = gp_find_byte(s, start, end, 58u8)
+    colon
+}
+
+priv fn gp_next_path_seg(s: str, pos: u64, path_end: u64) -> (u64, u64) {
+    let p: u64 = pos
+    while p < path_end && s.byte(p) == 47u8 {
+        p += 1u64
+    }
+    let q: u64 = p
+    while q < path_end && s.byte(q) != 47u8 {
+        q += 1u64
+    }
+    (p, q)
+}
+
+/// Zero-allocation classifier for browser tab workloads (Game/WebGL vs PasskeyAuth vs HeavyApp vs Standard).
+/// Recognizes `ce://<game>`, `cell://<game>`, `https://play.ce-net.com/...`, local `/app/<game>` and `/ce/<game>`,
+/// and `ce://site/<game>` routes without allocating any heap memory.
+pub fn classify_tab_workload(url: str) -> TabWorkload {
+    let (a, b) = gp_trim_bounds(url)
+    if a >= b {
+        return .Standard
+    }
+    let body_start: u64 = a
+    let is_ce_like: bool = false
+    if gp_starts_with_ci(url, a, b, "ce://") {
+        body_start = a + 5u64
+        is_ce_like = true
+    } else if gp_starts_with_ci(url, a, b, "cell://") {
+        body_start = a + 7u64
+        is_ce_like = true
+    } else if gp_starts_with_ci(url, a, b, "https://") {
+        body_start = a + 8u64
+    } else if gp_starts_with_ci(url, a, b, "http://") {
+        body_start = a + 7u64
+    } else {
+        // Bare slug or host
+        let delim: u64 = gp_find_delim(url, a, b)
+        let he: u64 = gp_strip_port(url, a, delim)
+        if gp_is_game_slug(url, a, he) {
+            return .GameWebGl
+        }
+        if gp_is_passkey_slug(url, a, he) {
+            return .PasskeyAuth
+        }
+        return .Standard
+    }
+
+    let auth_end: u64 = gp_find_delim(url, body_start, b)
+    let host_end: u64 = gp_strip_port(url, body_start, auth_end)
+    let path_end: u64 = b
+    let q_pos: u64 = gp_find_byte(url, auth_end, b, 63u8)
+    let h_pos: u64 = gp_find_byte(url, auth_end, b, 35u8)
+    if q_pos < path_end {
+        path_end = q_pos
+    }
+    if h_pos < path_end {
+        path_end = h_pos
+    }
+
+    // 1. Direct `ce://<slug>` or `cell://<slug>` host check
+    if is_ce_like {
+        if gp_eq_ci(url, body_start, host_end, "site") {
+            let (s1, e1) = gp_next_path_seg(url, auth_end, path_end)
+            if gp_is_game_slug(url, s1, e1) {
+                return .GameWebGl
+            }
+            if gp_is_passkey_slug(url, s1, e1) {
+                return .PasskeyAuth
+            }
+        }
+        if gp_eq_ci(url, body_start, host_end, "web") {
+            let (s1, e1) = gp_next_path_seg(url, auth_end, path_end)
+            if gp_eq_ci(url, s1, e1, "play.ce-net.com") {
+                return .GameWebGl
+            }
+            let (s2, e2) = gp_next_path_seg(url, e1, path_end)
+            if gp_eq_ci(url, s2, e2, "play.ce-net.com") {
+                return .GameWebGl
+            }
+        }
+        if gp_is_game_slug(url, body_start, host_end) {
+            return .GameWebGl
+        }
+        if gp_is_passkey_slug(url, body_start, host_end) {
+            return .PasskeyAuth
+        }
+        if gp_is_heavy_app_slug(url, body_start, host_end) {
+            return .HeavyApp
+        }
+        return .Standard
+    }
+
+    // 2. Public game domain (`play.ce-net.com`, `*.play.ce-net.com`)
+    if gp_eq_ci(url, body_start, host_end, "play.ce-net.com")
+        || gp_ends_with_ci(url, body_start, host_end, ".play.ce-net.com")
+    {
+        return .GameWebGl
+    }
+
+    // 3. `apps.ce-net.com/approve`
+    if gp_eq_ci(url, body_start, host_end, "apps.ce-net.com") {
+        let (s1, e1) = gp_next_path_seg(url, auth_end, path_end)
+        if gp_is_passkey_slug(url, s1, e1) {
+            return .PasskeyAuth
+        }
+        if gp_is_game_slug(url, s1, e1) {
+            return .GameWebGl
+        }
+        if gp_is_heavy_app_slug(url, s1, e1) {
+            return .HeavyApp
+        }
+    }
+
+    // 4. Local/router proxy paths `/app/<slug>` or `/ce/<slug>`
+    let (seg1_s, seg1_e) = gp_next_path_seg(url, auth_end, path_end)
+    if gp_eq_ci(url, seg1_s, seg1_e, "app") || gp_eq_ci(url, seg1_s, seg1_e, "ce") {
+        let (seg2_s, seg2_e) = gp_next_path_seg(url, seg1_e, path_end)
+        if gp_is_game_slug(url, seg2_s, seg2_e) {
+            return .GameWebGl
+        }
+        if gp_is_passkey_slug(url, seg2_s, seg2_e) {
+            return .PasskeyAuth
+        }
+        if gp_is_heavy_app_slug(url, seg2_s, seg2_e) {
+            return .HeavyApp
+        }
+    }
+    if gp_is_game_slug(url, seg1_s, seg1_e) {
+        return .GameWebGl
+    }
+    .Standard
+}
+
+/// Zero-allocation check returning `true` iff `url` targets a 3D / WebGL / WASM game tab.
+pub fn is_game_or_webgl_url(url: str) -> bool {
+    classify_tab_workload(url) == .GameWebGl
+}
+
+/// Returns `true` iff `ce_host` requires a real HTTPS DNS domain for WebAuthn / hardware passkeys
+/// (because WebKit strictly rejects `navigator.credentials` on `127.0.0.1` and custom `ce://`/`cell://`
+/// origins with `"The effective domain of the document is not a valid domain."`).
+pub fn requires_https_webauthn_origin(ce_host: str) -> bool {
+    let (a, b) = gp_trim_bounds(ce_host)
+    if a >= b {
+        return false
+    }
+    gp_is_passkey_slug(ce_host, a, b)
+}
+
+priv fn gp_is_ipv4_or_numeric_host(s: str, start: u64, end: u64) -> bool {
+    if start >= end {
+        return true
+    }
+    let has_alpha: bool = false
+    let i: u64 = start
+    while i < end {
+        let b: u8 = gp_lower(s.byte(i))
+        if b >= 97u8 && b <= 122u8 {
+            // Allow hex `0x...` to still be caught if first two chars are `0x`
+            if !(i == start + 1u64 && b == 120u8 && s.byte(start) == 48u8) {
+                has_alpha = true
+            }
+        }
+        i += 1u64
+    }
+    !has_alpha
+}
+
+/// Zero-allocation WebAuthn effective-domain validator matching WebKit's `PublicKeyCredential` rules.
+/// Returns `true` ONLY for `https://<dns-domain>` (non-IP, non-localhost-IP, contains a dot) or
+/// `http://localhost[:port]`. Returns `false` for `http://127.0.0.1:...`, `100.x`, `[::1]`,
+/// `ce://`, `cell://`, `tauri://`, `file://`, and plain `http://` remote sites.
+pub fn is_webauthn_origin_valid(url: str) -> bool {
+    let (a, b) = gp_trim_bounds(url)
+    if a >= b {
+        return false
+    }
+    let is_https: bool = false
+    let body_start: u64 = a
+    if gp_starts_with_ci(url, a, b, "https://") {
+        is_https = true
+        body_start = a + 8u64
+    } else if gp_starts_with_ci(url, a, b, "http://") {
+        body_start = a + 7u64
+    } else {
+        return false
+    }
+    let auth_end: u64 = gp_find_delim(url, body_start, b)
+    if auth_end <= body_start {
+        return false
+    }
+    // Reject userinfo (`user@host`) and control/space bytes in authority
+    let k: u64 = body_start
+    while k < auth_end {
+        let ch: u8 = url.byte(k)
+        if ch <= 32u8 || ch == 127u8 || ch == 64u8 {
+            return false
+        }
+        k += 1u64
+    }
+    // Reject IPv6 brackets `[...]`
+    if url.byte(body_start) == 91u8 {
+        return false
+    }
+    let host_end: u64 = gp_strip_port(url, body_start, auth_end)
+    while host_end > body_start && url.byte(host_end - 1u64) == 46u8 {
+        host_end -= 1u64
+    }
+    if host_end <= body_start {
+        return false
+    }
+    if gp_eq_ci(url, body_start, host_end, "localhost") {
+        return true
+    }
+    if !is_https {
+        return false
+    }
+    if gp_is_ipv4_or_numeric_host(url, body_start, host_end) {
+        return false
+    }
+    // Must have at least one dot and valid hostname chars
+    let has_dot: bool = false
+    let prev_dot: bool = true
+    let j: u64 = body_start
+    while j < host_end {
+        let ch: u8 = gp_lower(url.byte(j))
+        let ok: bool = (ch >= 97u8 && ch <= 122u8)
+            || (ch >= 48u8 && ch <= 57u8)
+            || ch == 45u8
+            || ch == 46u8
+        if !ok {
+            return false
+        }
+        if ch == 46u8 {
+            if prev_dot {
+                return false
+            }
+            has_dot = true
+            prev_dot = true
+        } else {
+            prev_dot = false
+        }
+        j += 1u64
+    }
+    has_dot && !prev_dot
+}
+
+priv fn slot_is_live(t: GameTabSlot) -> bool {
+    (t.flags & TAB_FLAG_LIVE) != 0u32
+}
+
+priv fn slot_is_protected(t: GameTabSlot) -> bool {
+    (t.flags & (TAB_FLAG_PINNED | TAB_FLAG_GAME | TAB_FLAG_MULTIPLAYER)) != 0u32
+}
+
+/// Zero-allocation Game/WebGL-Aware LRU Tab Sleep Scheduler (`@budget(max_heap_allocs: 0)`).
+///
+/// Protection invariants:
+/// 1. NEVER suspends `active_tab_id`.
+/// 2. NEVER suspends `TAB_FLAG_PINNED`, `TAB_FLAG_GAME`, or `TAB_FLAG_MULTIPLAYER` tabs so
+///    switching away from Emberwild / Everbrick / Vitruvian never destroys its WebGL context.
+/// 3. When `game_mode_active == true`, evicts ALL non-active, non-protected live background tabs
+///    immediately so the active 3D game gets dedicated GPU & memory headroom.
+/// 4. Otherwise, evicts least-recently-used non-protected live tabs (tie-broken by ascending `id`)
+///    only when total live tabs exceed `max_live`.
+pub fn pick_tabs_to_suspend_game_aware_into(
+    tabs: [GameTabSlot],
+    active_tab_id: u32,
+    max_live: u64,
+    game_mode_active: bool,
+    mut out_ids: [u32],
+) -> u32 {
+    let protected_other: u64 = 0u64
+    let evictable_count: u64 = 0u64
+    let i: u64 = 0u64
+    while i < tabs.len() {
+        let t: GameTabSlot = tabs[i]
+        if slot_is_live(t) && t.id != active_tab_id {
+            if slot_is_protected(t) {
+                protected_other += 1u64
+            } else {
+                evictable_count += 1u64
+            }
+        }
+        i += 1u64
+    }
+    if evictable_count == 0u64 || out_ids.is_empty() {
+        return 0u32
+    }
+
+    let need: u64 = if game_mode_active {
+        evictable_count
+    } else {
+        let reserved: u64 = 1u64 + protected_other
+        let room: u64 = if max_live > reserved { max_live - reserved } else { 0u64 }
+        if evictable_count <= room {
+            return 0u32
+        }
+        evictable_count - room
+    }
+
+    let cap: u64 = if need < out_ids.len() { need } else { out_ids.len() }
+    let written: u64 = 0u64
+    let has_prev: bool = false
+    let prev_ts: u64 = 0u64
+    let prev_id: u32 = 0u32
+
+    while written < cap {
+        let found: bool = false
+        let best_ts: u64 = 0u64
+        let best_id: u32 = 0u32
+        let k: u64 = 0u64
+        while k < tabs.len() {
+            let t: GameTabSlot = tabs[k]
+            if slot_is_live(t) && t.id != active_tab_id && !slot_is_protected(t) {
+                let after_prev: bool = if !has_prev {
+                    true
+                } else if t.last_used_ms > prev_ts {
+                    true
+                } else {
+                    t.last_used_ms == prev_ts && t.id > prev_id
+                }
+                if after_prev {
+                    let better: bool = if !found {
+                        true
+                    } else if t.last_used_ms < best_ts {
+                        true
+                    } else {
+                        t.last_used_ms == best_ts && t.id < best_id
+                    }
+                    if better {
+                        found = true
+                        best_ts = t.last_used_ms
+                        best_id = t.id
+                    }
+                }
+            }
+            k += 1u64
+        }
+        if !found {
+            break
+        }
+        out_ids[written] = best_id
+        written += 1u64
+        has_prev = true
+        prev_ts = best_ts
+        prev_id = best_id
+    }
+    written.to_u32()
+}
+
+/// Zero-allocation Frame-Budget & DPR/GPU Policy Calculator.
+/// Prevents 2× Retina over-shading (4× pixel fill rate) and background tab GPU contention
+/// for 3D WebGL/WASM games like Emberwild while keeping 2D UI razor sharp.
+pub fn compute_game_perf_policy(
+    workload: TabWorkload,
+    mode: GamePerfMode,
+    host_dpr_x100: u32,
+    live_tab_count: u32,
+) -> PerfPolicy {
+    let clamped_dpr: u32 = if host_dpr_x100 < 100u32 {
+        100u32
+    } else if host_dpr_x100 > 300u32 {
+        300u32
+    } else {
+        host_dpr_x100
+    }
+
+    if workload == .GameWebGl {
+        let dpr_cap: u32 = match mode {
+            GamePerfMode.Ultra => 100u32,
+            GamePerfMode.Performance => 100u32,
+            GamePerfMode.Auto => if clamped_dpr >= 200u32 { 125u32 } else { clamped_dpr },
+            GamePerfMode.Balanced => if clamped_dpr >= 200u32 { 150u32 } else { clamped_dpr },
+        }
+        let target_fps: u32 = match mode {
+            GamePerfMode.Ultra => 120u32,
+            GamePerfMode.Performance => 60u32,
+            GamePerfMode.Auto => 60u32,
+            GamePerfMode.Balanced => 60u32,
+        }
+        let budget_us: u32 = if target_fps == 120u32 { 8333u32 } else { 16667u32 }
+        let suspend_bg: u8 = match mode {
+            GamePerfMode.Ultra => 1u8,
+            GamePerfMode.Performance => 1u8,
+            GamePerfMode.Auto => if live_tab_count > 3u32 { 1u8 } else { 0u8 },
+            GamePerfMode.Balanced => 0u8,
+        }
+        let max_live: u32 = match mode {
+            GamePerfMode.Ultra => 2u32,
+            GamePerfMode.Performance => 3u32,
+            GamePerfMode.Auto => 6u32,
+            GamePerfMode.Balanced => 6u32,
+        }
+        return PerfPolicy {
+            target_fps: target_fps
+            frame_budget_us: budget_us
+            max_dpr_x100: if dpr_cap < clamped_dpr { dpr_cap } else { clamped_dpr }
+            max_live_tabs: max_live
+            suspend_bg_tabs: suspend_bg
+            pause_hidden_raf: 1u8
+            cache_tier: 2u8
+            webgl_power_high: 1u8
+        }
+    }
+
+    PerfPolicy {
+        target_fps: 60u32
+        frame_budget_us: 16667u32
+        max_dpr_x100: clamped_dpr
+        max_live_tabs: 6u32
+        suspend_bg_tabs: 0u8
+        pause_hidden_raf: 1u8
+        cache_tier: 1u8
+        webgl_power_high: 0u8
+    }
+}
+
+priv fn gp_path_without_query(path: str) -> (u64, u64) {
+    let (a, b) = gp_trim_bounds(path)
+    let end: u64 = b
+    let q: u64 = gp_find_byte(path, a, b, 63u8)
+    let h: u64 = gp_find_byte(path, a, b, 35u8)
+    if q < end {
+        end = q
+    }
+    if h < end {
+        end = h
+    }
+    (a, end)
+}
+
+priv fn gp_last_dot_in_basename(path: str, start: u64, end: u64) -> Option<u64> {
+    let i: u64 = end
+    while i > start {
+        i -= 1u64
+        let ch: u8 = path.byte(i)
+        if ch == 47u8 {
+            return .None
+        }
+        if ch == 46u8 {
+            return .Some(i)
+        }
+    }
+    .None
+}
+
+/// Zero-allocation asset MIME classifier covering web, WASM, 3D models (`glb`/`gltf`),
+/// game audio (`ogg`/`mp3`/`wav`), fonts (`woff2`), and images.
+pub fn classify_asset_mime(path: str) -> AssetMime {
+    let (a, end) = gp_path_without_query(path)
+    let .Some(dot) = gp_last_dot_in_basename(path, a, end) else {
+        return .Html
+    }
+    let ext_s: u64 = dot + 1u64
+    if ext_s >= end {
+        return .Html
+    }
+    if gp_eq_ci(path, ext_s, end, "js") || gp_eq_ci(path, ext_s, end, "mjs") {
+        return .JavaScript
+    }
+    if gp_eq_ci(path, ext_s, end, "wasm") {
+        return .Wasm
+    }
+    if gp_eq_ci(path, ext_s, end, "css") {
+        return .Css
+    }
+    if gp_eq_ci(path, ext_s, end, "json") || gp_eq_ci(path, ext_s, end, "map") {
+        return .Json
+    }
+    if gp_eq_ci(path, ext_s, end, "png") {
+        return .Png
+    }
+    if gp_eq_ci(path, ext_s, end, "jpg") || gp_eq_ci(path, ext_s, end, "jpeg") {
+        return .Jpeg
+    }
+    if gp_eq_ci(path, ext_s, end, "webp") {
+        return .Webp
+    }
+    if gp_eq_ci(path, ext_s, end, "svg") {
+        return .Svg
+    }
+    if gp_eq_ci(path, ext_s, end, "gif") {
+        return .Gif
+    }
+    if gp_eq_ci(path, ext_s, end, "ico") {
+        return .Icon
+    }
+    if gp_eq_ci(path, ext_s, end, "woff2") {
+        return .Woff2
+    }
+    if gp_eq_ci(path, ext_s, end, "glb") {
+        return .Glb
+    }
+    if gp_eq_ci(path, ext_s, end, "gltf") {
+        return .Gltf
+    }
+    if gp_eq_ci(path, ext_s, end, "ogg") {
+        return .AudioOgg
+    }
+    if gp_eq_ci(path, ext_s, end, "mp3") {
+        return .AudioMp3
+    }
+    if gp_eq_ci(path, ext_s, end, "wav") {
+        return .AudioWav
+    }
+    if gp_eq_ci(path, ext_s, end, "bin") || gp_eq_ci(path, ext_s, end, "ktx2") || gp_eq_ci(path, ext_s, end, "hdr") {
+        return .Binary
+    }
+    if gp_eq_ci(path, ext_s, end, "txt") || gp_eq_ci(path, ext_s, end, "glsl") || gp_eq_ci(path, ext_s, end, "wgsl") {
+        return .Text
+    }
+    if gp_eq_ci(path, ext_s, end, "html") || gp_eq_ci(path, ext_s, end, "htm") {
+        return .Html
+    }
+    .Binary
+}
+
+priv fn gp_looks_content_hashed_chunk(path: str, start: u64, end: u64) -> bool {
+    // Matches esbuild/vite/webpack hashed chunk names such as `chunk-4JFBE5RD.js` or `app.8f3a91c2.js`
+    let base_start: u64 = start
+    let i: u64 = end
+    while i > start {
+        i -= 1u64
+        if path.byte(i) == 47u8 {
+            base_start = i + 1u64
+            break
+        }
+    }
+    if gp_starts_with_ci(path, base_start, end, "chunk-") {
+        return true
+    }
+    let .Some(dot) = gp_last_dot_in_basename(path, base_start, end) else {
+        return false
+    }
+    // Check for `-XXXXXXXX.` or `.XXXXXXXX.` where X is >= 8 hex/alnum chars
+    let sep: u64 = dot
+    while sep > base_start {
+        sep -= 1u64
+        let ch: u8 = path.byte(sep)
+        if ch == 45u8 || ch == 46u8 {
+            let token_len: u64 = dot - (sep + 1u64)
+            if token_len >= 8u64 && token_len <= 16u64 {
+                let digits: u64 = 0u64
+                let letters: u64 = 0u64
+                let k: u64 = sep + 1u64
+                let all_alnum: bool = true
+                while k < dot {
+                    let c: u8 = gp_lower(path.byte(k))
+                    if c >= 48u8 && c <= 57u8 {
+                        digits += 1u64
+                    } else if c >= 97u8 && c <= 122u8 {
+                        letters += 1u64
+                    } else {
+                        all_alnum = false
+                        break
+                    }
+                    k += 1u64
+                }
+                if all_alnum && digits >= 2u64 && letters >= 1u64 {
+                    return true
+                }
+            }
+            break
+        }
+    }
+    false
+}
+
+/// Zero-allocation `Cache-Control` policy classifier.
+/// Eliminates the `Cache-Control: no-store` bottleneck on immutable WASM, font, 3D mesh,
+/// audio, and content-hashed JS chunks while keeping private/API responses strictly `no-store`.
+pub fn classify_asset_cache(path: str, is_private: bool) -> CachePolicy {
+    if is_private {
+        return .NoStore
+    }
+    let (a, end) = gp_path_without_query(path)
+    if gp_starts_with_ci(path, a, end, "/api/") {
+        return .NoStore
+    }
+    let mime: AssetMime = classify_asset_mime(path)
+    match mime {
+        AssetMime.Wasm => .ImmutableLong,
+        AssetMime.Woff2 => .ImmutableLong,
+        AssetMime.Glb => .ImmutableLong,
+        AssetMime.Gltf => .ImmutableLong,
+        AssetMime.AudioOgg => .ImmutableLong,
+        AssetMime.AudioMp3 => .ImmutableLong,
+        AssetMime.AudioWav => .ImmutableLong,
+        AssetMime.JavaScript => if gp_looks_content_hashed_chunk(path, a, end) {
+            .ImmutableLong
+        } else {
+            .ShortPublic
+        },
+        AssetMime.Css => if gp_looks_content_hashed_chunk(path, a, end) {
+            .ImmutableLong
+        } else {
+            .ShortPublic
+        },
+        AssetMime.Png => .ShortPublic,
+        AssetMime.Jpeg => .ShortPublic,
+        AssetMime.Webp => .ShortPublic,
+        AssetMime.Svg => .ShortPublic,
+        AssetMime.Gif => .ShortPublic,
+        AssetMime.Icon => .ShortPublic,
+        AssetMime.Binary => .ShortPublic,
+        AssetMime.Json => .NoCacheRevalidate,
+        AssetMime.Text => .NoCacheRevalidate,
+        AssetMime.Html => .NoCacheRevalidate,
+    }
+}
+
+pub fn asset_mime_str(m: AssetMime) -> str {
+    match m {
+        AssetMime.Html => "text/html; charset=utf-8",
+        AssetMime.Css => "text/css; charset=utf-8",
+        AssetMime.JavaScript => "text/javascript; charset=utf-8",
+        AssetMime.Wasm => "application/wasm",
+        AssetMime.Json => "application/json; charset=utf-8",
+        AssetMime.Svg => "image/svg+xml",
+        AssetMime.Png => "image/png",
+        AssetMime.Jpeg => "image/jpeg",
+        AssetMime.Webp => "image/webp",
+        AssetMime.Gif => "image/gif",
+        AssetMime.Icon => "image/x-icon",
+        AssetMime.Woff2 => "font/woff2",
+        AssetMime.Glb => "model/gltf-binary",
+        AssetMime.Gltf => "model/gltf+json",
+        AssetMime.AudioOgg => "audio/ogg",
+        AssetMime.AudioMp3 => "audio/mpeg",
+        AssetMime.AudioWav => "audio/wav",
+        AssetMime.Binary => "application/octet-stream",
+        AssetMime.Text => "text/plain; charset=utf-8",
+    }
+}
+
+pub fn asset_cache_control_str(c: CachePolicy) -> str {
+    match c {
+        CachePolicy.NoStore => "no-store",
+        CachePolicy.NoCacheRevalidate => "no-cache",
+        CachePolicy.ShortPublic => "public, max-age=300",
+        CachePolicy.ImmutableLong => "public, max-age=31536000, immutable",
+    }
+}
+
+pub fn asset_mime_code(m: AssetMime) -> u8 {
+    match m {
+        AssetMime.Html => 0u8,
+        AssetMime.Css => 1u8,
+        AssetMime.JavaScript => 2u8,
+        AssetMime.Wasm => 3u8,
+        AssetMime.Json => 4u8,
+        AssetMime.Svg => 5u8,
+        AssetMime.Png => 6u8,
+        AssetMime.Jpeg => 7u8,
+        AssetMime.Webp => 8u8,
+        AssetMime.Gif => 9u8,
+        AssetMime.Icon => 10u8,
+        AssetMime.Woff2 => 11u8,
+        AssetMime.Glb => 12u8,
+        AssetMime.Gltf => 13u8,
+        AssetMime.AudioOgg => 14u8,
+        AssetMime.AudioMp3 => 15u8,
+        AssetMime.AudioWav => 16u8,
+        AssetMime.Binary => 17u8,
+        AssetMime.Text => 18u8,
+    }
+}
+
+pub fn cache_policy_code(c: CachePolicy) -> u8 {
+    match c {
+        CachePolicy.NoStore => 0u8,
+        CachePolicy.NoCacheRevalidate => 1u8,
+        CachePolicy.ShortPublic => 2u8,
+        CachePolicy.ImmutableLong => 3u8,
+    }
+}

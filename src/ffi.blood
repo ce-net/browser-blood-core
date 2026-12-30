@@ -4,6 +4,62 @@ namespace browser_blood_core
 // Every entry delegates directly to pure Blood core functions so there is zero
 // duplication between Blood VM tests and the Rust FFI surface.
 
+// Route and UI hot paths borrow the original bytes. No UTF-8 conversion,
+// owned strings, C strings, heap-backed result objects, or process state.
+@export("bbc_classify_url")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_classify_url(url: [u8]) -> u8 {
+    classify_url(url)
+}
+
+@export("bbc_has_loopback_leak")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_has_loopback_leak(url: [u8]) -> u8 {
+    has_loopback_leak(url)
+}
+
+@export("bbc_route_cache_ttl_ms")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_route_cache_ttl_ms(url: [u8], resolved: u8) -> u64 {
+    route_cache_ttl_ms(url, resolved)
+}
+
+@export("bbc_is_internal_page")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_is_internal_page(url: [u8]) -> u8 {
+    is_internal_page(url)
+}
+
+@export("bbc_should_skip_emit")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_should_skip_emit(previous_hash: u64, current_hash: u64) -> u8 {
+    should_skip_emit(previous_hash, current_hash)
+}
+
+@export("bbc_fnv1a64")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_fnv1a64(bytes: [u8]) -> u64 {
+    fnv1a64(bytes)
+}
+
+@export("bbc_omnibox_score")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_omnibox_score(query: [u8], url: [u8], title: [u8]) -> u32 {
+    omnibox_score(query, url, title)
+}
+
+@export("bbc_webview_eviction_count")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_webview_eviction_count(live: u32, ram_mb: u32, pressure: u8) -> u32 {
+    webview_eviction_count(live, ram_mb, pressure)
+}
+
+@export("bbc_poll_interval_ms")
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
+pub fn bbc_poll_interval_ms(hidden: u8, busy: u8) -> u32 {
+    poll_interval_ms(hidden, busy)
+}
+
 @export("bbc_is_safe_url")
 pub fn bbc_is_safe_url(url_utf8: [u8]) -> u8 {
     let s: str = std.text.from_utf8_slice(url_utf8) catch { std.Malformed { .. } => return 0u8 }

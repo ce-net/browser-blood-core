@@ -37,30 +37,27 @@ priv fn kind_priority(k: SuggestionKind) -> u32 {
     }
 }
 
-priv fn strip_scheme_for_match(low_uri: str) -> view str {
-    let rest: view str = if low_uri.starts_with("ce://web/") {
-        low_uri[9u64..low_uri.len()]
-    } else if low_uri.starts_with("https://") {
-        low_uri[8u64..low_uri.len()]
-    } else if low_uri.starts_with("http://") {
-        low_uri[7u64..low_uri.len()]
-    } else if low_uri.starts_with("cell://") {
-        low_uri[7u64..low_uri.len()]
-    } else if low_uri.starts_with("ce://") {
-        low_uri[5u64..low_uri.len()]
+priv fn strip_scheme_for_match(uri: [u8]) -> [u8] {
+    let bridge: u64 = web_bridge_prefix_len(uri)
+    let start: u64 = if bridge > 0u64 {
+        bridge
+    } else if route_starts_at(uri, 0u64, "https://") {
+        8u64
+    } else if route_starts_at(uri, 0u64, "http://") || route_starts_at(uri, 0u64, "cell://") {
+        7u64
+    } else if route_starts_at(uri, 0u64, "ce://") {
+        5u64
     } else {
-        low_uri[0u64..low_uri.len()]
+        0u64
     }
-    let no_www: view str = if rest.starts_with("www.") {
-        rest[4u64..rest.len()]
-    } else {
-        rest
+    if route_starts_at(uri, start, "www.") {
+        start += 4u64
     }
-    let end: u64 = no_www.len()
-    while end > 0u64 && no_www.byte(end - 1u64) == 47u8 {
+    let end: u64 = uri.len()
+    while end > start && uri[end - 1u64] == 47u8 {
         end -= 1u64
     }
-    no_www[0u64..end]
+    uri[start..end]
 }
 
 priv fn canonical_dedup_key(uri: str) -> str {
@@ -82,23 +79,72 @@ priv fn canonical_dedup_key(uri: str) -> str {
     norm[0u64..end].clone()
 }
 
-priv fn has_word_boundary_match(haystack: str, needle: str) -> bool {
-    if needle.is_empty() {
+priv fn omnibox_prefix(text: [u8], q: [u8]) -> bool {
+    if q.len() > text.len() {
         return false
     }
-    let pos: u64 = 0u64
-    while pos < haystack.len() {
-        let hit: u64 = haystack.find_from(needle, pos) catch { NotFound { .. } => return false }
-        if hit == 0u64 {
-            return true
+    let i: u64 = 0u64
+    while i < q.len() {
+        if to_ascii_lower_byte(text[i]) != to_ascii_lower_byte(q[i]) {
+            return false
         }
-        let prev: u8 = haystack.byte(hit - 1u64)
-        if prev == 32u8 || prev == 45u8 || prev == 95u8 || prev == 47u8 || prev == 46u8 || prev == 58u8 {
-            return true
-        }
-        pos = hit + 1u64
+        i += 1u64
     }
-    false
+    true
+}
+
+priv fn omnibox_word_start(text: [u8], start: u64) -> bool {
+    if start == 0u64 { return true }
+    let b: u8 = text[start - 1u64]
+    b == 32u8 || b == 45u8 || b == 95u8 || b == 47u8 || b == 46u8 || b == 58u8
+}
+
+// Rolling comparison avoids rescanning long runs of repeated input on each
+// keystroke. Always confirm a hash hit byte-for-byte, folding ASCII only.
+@overflow(wrap)
+priv fn omnibox_substring(text: [u8], q: [u8], title: bool) -> u32 {
+    if q.is_empty() || q.len() > text.len() {
+        return 0u32
+    }
+    let target: u64 = 0u64
+    let window: u64 = 0u64
+    let power: u64 = 1u64
+    let i: u64 = 0u64
+    while i < q.len() {
+        target = target * 257u64 + to_ascii_lower_byte(q[i]).to_u64()
+        window = window * 257u64 + to_ascii_lower_byte(text[i]).to_u64()
+        power *= 257u64
+        i += 1u64
+    }
+    let best: u32 = 0u32
+    loop {
+        let start: u64 = i - q.len()
+        // After a substring hit only a word start can improve the score.
+        if target == window && (best == 0u32 || omnibox_word_start(text, start))
+            && omnibox_prefix(text[start..i], q) {
+            if !title { return 300u32 }
+            if start == 0u64 { return 650u32 }
+            if omnibox_word_start(text, start) { return 550u32 }
+            best = 500u32
+        }
+        if i == text.len() { return best }
+        window = window * 257u64 + to_ascii_lower_byte(text[i]).to_u64()
+            - power * to_ascii_lower_byte(text[start]).to_u64()
+        i += 1u64
+    }
+}
+
+priv fn omnibox_match_tier(q: [u8], uri: [u8], title: [u8]) -> u32 {
+    let stripped: [u8] = strip_scheme_for_match(uri)
+    let full_prefix: bool = omnibox_prefix(uri, q)
+    let short_prefix: bool = omnibox_prefix(stripped, q)
+    if (full_prefix && uri.len() == q.len()) || (short_prefix && stripped.len() == q.len()) {
+        return 1000u32
+    }
+    if full_prefix || short_prefix { return 800u32 }
+    let score: u32 = omnibox_substring(title, q, true)
+    if score > 0u32 { return score }
+    omnibox_substring(uri, q, false)
 }
 
 /// Score a single omnibox suggestion against `query`.
@@ -110,32 +156,15 @@ priv fn has_word_boundary_match(haystack: str, needle: str) -> bool {
 /// - Title word-boundary match: `550..615`
 /// - Title substring match: `500..565`
 /// - URL substring match: `300..365`
+@budget(max_heap_allocs: 0, max_buffer_copies: 0)
 pub fn score_suggestion(query: str, item: SuggestionInput) -> u32 {
-    let q: str = ascii_lower(query.trim())
+    let q: [u8] = trim_ascii_space(query)
     let kind_bonus: u32 = kind_priority(item.kind)
     let visit_bonus: u32 = if item.visit_count > 25u32 { 25u32 } else { item.visit_count }
     if q.is_empty() {
         return 100u32 + kind_bonus + visit_bonus
     }
-    let uri_low: str = ascii_lower(item.uri.trim())
-    let stripped: view str = strip_scheme_for_match(uri_low)
-    let title_low: str = ascii_lower(item.title.trim())
-
-    let base: u32 = if uri_low == q || stripped == q {
-        1000u32
-    } else if uri_low.starts_with(q) || stripped.starts_with(q) {
-        800u32
-    } else if title_low.starts_with(q) {
-        650u32
-    } else if has_word_boundary_match(title_low, q) {
-        550u32
-    } else if title_low.contains(q) {
-        500u32
-    } else if uri_low.contains(q) {
-        300u32
-    } else {
-        0u32
-    }
+    let base: u32 = omnibox_match_tier(q, trim_ascii_space(item.uri), trim_ascii_space(item.title))
 
     if base == 0u32 {
         0u32

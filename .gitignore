@@ -11,3 +11,26 @@ include/
 *.exp
 *.o
 *.obj
+
+# Added by CE-Net version-control hygiene
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.p12
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.db
+*.db-wal
+*.db-shm
+target/
+node_modules/
+.blood-cache/
+.blood-store/
+__pycache__/
+*.pyc
+.DS_Store
+rooms-*.v*
